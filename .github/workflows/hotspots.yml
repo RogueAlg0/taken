@@ -5,10 +5,12 @@ name: Hotspot badge refresh
 # every push to main; when the numbers changed, a refresh PR is opened. The
 # PR goes through the normal required checks like any other change.
 #
-# The refresh-branch push and the auto-merge both use the HOTSPOT_MERGE_PAT
-# secret (a fine-grained PAT), not GITHUB_TOKEN: bot-attributed pushes
-# produce pull_request runs that fail immediately with zero jobs, so
-# required checks fail and auto-merge never fires (#361).
+# The refresh-branch push, the PR itself and the auto-merge all use the
+# HOTSPOT_MERGE_PAT secret (a fine-grained PAT), not GITHUB_TOKEN:
+# bot-attributed pushes produce pull_request runs that fail immediately with
+# zero jobs, so required checks fail and auto-merge never fires (#361). A PR
+# opened with GITHUB_TOKEN gets the same zero-job pull_request runs, so its
+# head commit never gets a CodeQL analysis (#582).
 # Merges attributed to GITHUB_TOKEN do not trigger new workflow runs, which
 # left main's HEAD with no CI signal (#88).
 
@@ -61,7 +63,13 @@ jobs:
           git commit -m "chore: refresh hotspot badge metrics"
           git push origin "$BRANCH"
           MSG=$(python -c "import json; b=json.load(open('docs/badges/hotspot.json')); print(b['message'])")
-          gh pr create --base main --head "$BRANCH" \
+          # Opening the PR with the PAT attributes its pull_request runs
+          # (CodeQL, CI, Docs, SonarQube) to a user, so they run like on any
+          # other PR and the head commit gets its CodeQL analysis (#582).
+          if [ -z "$MERGE_TOKEN" ]; then
+            echo "WARNING: HOTSPOT_MERGE_PAT is not set; opening the PR with GITHUB_TOKEN (its pull_request runs will fail with zero jobs, see #582)"
+          fi
+          GH_TOKEN="${MERGE_TOKEN:-$GH_TOKEN}" gh pr create --base main --head "$BRANCH" \
             --title "chore: refresh hotspot badge metrics" \
             --body "Refresh of the README hotspots badge (assessed at ${GITHUB_SHA::7}). Current reading: **${MSG}**. Metric: cyclomatic complexity x commit churn per file; see \`scripts/hotspots.py\`."
           # A merge enabled with GITHUB_TOKEN does not trigger new workflow
