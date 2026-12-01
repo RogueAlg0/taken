@@ -69,10 +69,41 @@ REPO_RE = re.compile(r"^([^/\s#]+)/([^/\s#]+)$")
 WEB_SCAN_DEFAULT = 5
 WEB_SCAN_MAX = 10
 
+# Rough request costs used for the pre-run budget note (#221): one issue
+# check, and one discover candidate (the check plus its comments for the
+# engagement score). Discover's label searches use GitHub's separate search
+# bucket, so they don't count against the core budget.
+WEB_CHECK_COST = 8
+WEB_DISCOVER_COST = 9
+
+# The visitor's core request budget, as GitHub last reported it (#221).
+# Every API response carries X-RateLimit-* headers, which GitHub exposes to
+# CORS, so this follows the real per-IP budget, other tabs included. None
+# until GitHub has answered once.
+_budget = {"limit": None, "remaining": None, "reset": None}
+
+CLI_HINT = (
+    "For deeper scans, use the CLI with your own login (5,000/hour): "
+    "gh auth login, then uvx --from taken-gh taken owner/repo#123."
+)
+
+
+def _rate_from_headers(get_header):
+    """{limit, remaining, reset} from X-RateLimit-* headers, or None if absent."""
+    try:
+        return {
+            "limit": int(get_header("X-RateLimit-Limit")),
+            "remaining": int(get_header("X-RateLimit-Remaining")),
+            "reset": int(get_header("X-RateLimit-Reset")),
+        }
+    except (TypeError, ValueError):
+        return None
+
 
 def _http_get(url):
-    """Synchronous GET via XHR. Returns (status, text).
+    """Synchronous GET via XHR. Returns (status, text, rate).
 
+    rate is the response's X-RateLimit-* values (see _rate_from_headers).
     Synchronous XHR is deprecated but still works in every major browser,
     and it is the only way to keep taken's synchronous pipeline 100%
     unmodified in Pyodide.
@@ -83,23 +114,99 @@ def _http_get(url):
     xhr.open("GET", url, False)
     xhr.setRequestHeader("Accept", "application/vnd.github+json")
     xhr.send()
-    return xhr.status, xhr.responseText
+    return xhr.status, xhr.responseText, _rate_from_headers(xhr.getResponseHeader)
+
+
+def _now():
+    return datetime.now(timezone.utc).timestamp()
+
+
+def _current_budget():
+    """The last reported budget; full again once its reset time has passed."""
+    reset = _budget["reset"]
+    if reset is not None and _budget["limit"] is not None and reset <= _now():
+        return {"limit": _budget["limit"], "remaining": _budget["limit"], "reset": None}
+    return dict(_budget)
+
+
+def _resets_in():
+    """' (resets in N min)', or '' when the reset time is unknown."""
+    reset = _current_budget()["reset"]
+    if reset is None:
+        return ""
+    minutes = max(1, -(-int(reset - _now()) // 60))
+    return f" (resets in {minutes} min)"
+
+
+def budget_state():
+    """The meter's numbers as JSON, for pyconsole.js to show under the terminal."""
+    return json.dumps(_current_budget())
+
+
+def refresh_budget():
+    """Fill the meter from GET /rate_limit, which GitHub doesn't count."""
+    try:
+        status, text, _rate = _http_get("https://api.github.com/rate_limit")
+        if status == 200:
+            core = json.loads(text)["resources"]["core"]
+            _budget.update(
+                limit=int(core["limit"]),
+                remaining=int(core["remaining"]),
+                reset=int(core["reset"]),
+            )
+    except Exception:  # the meter is optional; never break page load
+        pass
+    return budget_state()
 
 
 def _web_gh_api(endpoint, params=None):
     url = "https://api.github.com/" + endpoint.lstrip("/")
     if params:
         url += "?" + urlencode(params)
-    status, text = _http_get(url)
+    status, text, rate = _http_get(url)
+    # Search responses report the small search bucket, not the core budget.
+    if rate is not None and not endpoint.lstrip("/").startswith("search/"):
+        _budget.update(rate)
     if status == 200:
         return json.loads(text)
     if status == 404:
         raise checks.NotFoundError(f"not found: {endpoint}")
     if status == 403:
         raise checks.TakenError(
-            "GitHub API rate limit reached (60/hour for visitors without login). Try again later."
+            "GitHub API rate limit reached (60/hour for visitors without login)"
+            f"{_resets_in()}. {CLI_HINT}"
         )
     raise checks.TakenError(f"GitHub API returned HTTP {status} for {endpoint}")
+
+
+def _budget_note(cost, smaller=None):
+    """A note when a run may not fit the remaining budget, else ''.
+
+    The run goes ahead either way: the cost is an upper bound (early stop
+    often spends less), and the note lets the visitor decide.
+    """
+    remaining = _current_budget()["remaining"]
+    if remaining is None or cost <= remaining:
+        return ""
+    if remaining == 0:
+        return (
+            f"note: the 60/hour visitor budget is spent{_resets_in()}, "
+            f"so this run will likely fail. {CLI_HINT}"
+        )
+    note = (
+        f"note: this run may need about {cost} requests and {remaining} are left"
+        f"{_resets_in()}; running it anyway."
+    )
+    if smaller:
+        note += f" To stay inside the budget, try {smaller}."
+    return note
+
+
+def _with_note(note, output):
+    # A rate-limit error already says when the budget resets and where to go.
+    if not note or CLI_HINT in output:
+        return output
+    return f"{note}\n\n{output}"
 
 
 checks.gh_api = _web_gh_api
@@ -202,7 +309,8 @@ offline (no API calls):
   clear
 
 Repo scans check each issue live (~8 API requests each). Visitors get
-60 requests/hour, so scans default to 5 issues (max 10)."""
+60 requests/hour, so scans default to 5 issues (max 10). The line under
+the console shows how much of the hour's budget is used."""
 
 # Web live discover: 2 labels x 1 search page each, verify up to 3
 # candidates (~9 requests each). ~30 requests total, inside the 60/hour
@@ -438,7 +546,12 @@ def run_command(line):
         dme_match = re.search(r"--me\s+(\S+)", discover_rest)
         if dme_match:
             dme = dme_match.group(1)
-        return run_discover_web(dlimit, dlang, dlabel, dcontributors, dme)
+        remaining = _current_budget()["remaining"] or 0
+        dfit = remaining // WEB_DISCOVER_COST
+        note = _budget_note(
+            dlimit * WEB_DISCOVER_COST, f"--limit {dfit}" if 1 <= dfit < dlimit else None
+        )
+        return _with_note(note, run_discover_web(dlimit, dlang, dlabel, dcontributors, dme))
     m = re.match(r"^taken\s+(.+)$", line, re.I)
     if not m:
         return 'unknown command. Try "taken --help".'
@@ -463,11 +576,18 @@ def run_command(line):
         return "need an issue target: taken owner/repo#123 (or taken owner/repo to scan)"
     if target[0] == "repo":
         _, owner, repo = target
-        return run_repo_scan(owner, repo, limit, label, me)
+        # One request lists the issues, then each one is checked.
+        remaining = _current_budget()["remaining"] or 0
+        fit = (remaining - 1) // WEB_CHECK_COST
+        note = _budget_note(
+            1 + limit * WEB_CHECK_COST, f"--limit {fit}" if 1 <= fit < limit else None
+        )
+        return _with_note(note, run_repo_scan(owner, repo, limit, label, me))
     _, owner, repo, number = target
+    note = _budget_note(WEB_CHECK_COST)
     try:
         findings = checks.run_checks(owner, repo, number, me=me)
     except checks.TakenError as e:
-        return f"error: {e}"
+        return _with_note(note, f"error: {e}")
     verdict, reasons = decide(findings)
-    return format_human(findings, verdict, reasons)
+    return _with_note(note, format_human(findings, verdict, reasons))

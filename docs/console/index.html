@@ -54,6 +54,9 @@
                           color: #c9d1d9; font: inherit; padding: 0; }
   .term-hint { font-size: 0.85rem; opacity: 0.75; }
   .term-hint code { cursor: pointer; color: #7ee787; }
+  .term-budget { margin: -0.5rem 0 0.5rem; font-size: 0.85rem; color: #8b949e;
+                 font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .term-budget:empty { display: none; }
   footer { margin-top: 3rem; font-size: 0.9rem; opacity: 0.7; }
 </style>
 </head>
@@ -85,6 +88,7 @@ computed in your browser via GitHub's public API. No login, no install.
   <div class="term-bar"><span></span><span></span><span></span></div>
   <div id="xterm" style="padding: 0.5rem 0.75rem;"></div>
 </div>
+<p class="term-budget" id="term-budget" aria-live="polite"></p>
 <p class="term-hint">A real console: taken's actual Python code runs in your browser
 (Pyodide), with live checks against GitHub's public API. Try:
 <code data-cmd="taken microsoft/scope#1275">taken microsoft/scope#1275</code> ·

@@ -96,6 +96,29 @@
     term.write('\r\n\x1b[1;32m$\x1b[0m ');
   }
 
+  /* Request budget meter (#221): webshim keeps the X-RateLimit-* numbers
+   * from GitHub's last answer; show them under the terminal. */
+  var budgetEl = document.getElementById('term-budget');
+  function showBudget(json) {
+    if (!budgetEl) return;
+    var b;
+    try {
+      b = JSON.parse(json);
+    } catch (e) {
+      return;
+    }
+    if (b.limit == null || b.remaining == null) {
+      budgetEl.textContent = '';
+      return;
+    }
+    var text = (b.limit - b.remaining) + ' of ' + b.limit + ' requests used this hour';
+    if (b.reset) {
+      text += ', resets at ' +
+        new Date(b.reset * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+    budgetEl.textContent = text;
+  }
+
   out('loading Python runtime (one-time download, ~15 MB)...');
 
   loadPyodide({ indexURL: PYODIDE_URL }).then(function (py) {
@@ -115,6 +138,7 @@
     pyodide.FS.writeFile('/takenweb/transport.py', texts[3]);
     pyodide.FS.writeFile('/takenweb/webshim.py', texts[4]);
     pyodide.runPython("import sys; sys.path.insert(0, '/takenweb'); import webshim");
+    showBudget(pyodide.runPython('webshim.refresh_budget()'));
     ready = true;
     out("ready. taken's real Python code is running in your browser.");
     out('Type "taken --help". Live checks use GitHub\'s public API (60/hour, no login).');
@@ -147,6 +171,11 @@
         result = 'error: ' + String((e && e.message) || e);
       }
       out(result);
+      try {
+        showBudget(pyodide.runPython('webshim.budget_state()'));
+      } catch (e) {
+        /* the meter is optional */
+      }
       prompt();
     }, 30);
   }
