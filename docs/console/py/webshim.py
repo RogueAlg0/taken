@@ -96,7 +96,7 @@ def _rate_from_headers(get_header):
             "remaining": int(get_header("X-RateLimit-Remaining")),
             "reset": int(get_header("X-RateLimit-Reset")),
         }
-    except (TypeError, ValueError):
+    except Exception:  # the meter is optional; never break a check
         return None
 
 

@@ -82,6 +82,14 @@ def test_rate_from_headers_without_headers_is_none(webshim):
     assert webshim._rate_from_headers(lambda name: None) is None
 
 
+def test_rate_from_headers_survives_a_throwing_getter(webshim):
+    # Under Pyodide a JS-side throw arrives as a JsException, not a TypeError.
+    def get_header(name):
+        raise RuntimeError("getResponseHeader failed")
+
+    assert webshim._rate_from_headers(get_header) is None
+
+
 def test_core_response_updates_the_meter(monkeypatch, webshim):
     stub_http(monkeypatch, webshim, {"repos/octo/repo": (200, {}, rate(remaining=41))})
     webshim._web_gh_api("repos/octo/repo")
