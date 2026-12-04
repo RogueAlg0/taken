@@ -385,6 +385,9 @@ def format_human(findings, verdict, reasons):
     welcoming = checks.welcoming_signals(findings)
     if welcoming:
         lines.append(f"  welcoming: {', '.join(welcoming)}")
+    milestone = checks.milestone_summary(findings)
+    if milestone:
+        lines.append(f"  milestone: {milestone}")
     lines.append("")
     lines.append("why:")
     for reason in reasons:
@@ -528,6 +531,9 @@ def format_discover_line(result):
     """
     why = "; ".join(result["why"])
     markers = "".join(f" [{m}]" for m in result["friendly_labels"] + result["welcoming"])
+    milestone = checks.milestone_summary(result.get("findings") or {})
+    if milestone:
+        markers += f" [milestone: {milestone}]"
     return f"{result['score']:3}  {result['target']}  {why}{markers}"
 
 

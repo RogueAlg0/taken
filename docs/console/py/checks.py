@@ -389,6 +389,22 @@ def welcoming_signals(findings):
     return signals
 
 
+def milestone_summary(findings):
+    """One-line milestone summary for the issue, or None when it has none.
+
+    A milestone (especially one with a due date) means a maintainer has
+    planned for the issue. It comes from the issue payload the check suite
+    already fetches, so this adds no extra API calls.
+    """
+    milestone = (findings.get("issue") or {}).get("milestone")
+    if not milestone or not milestone.get("title"):
+        return None
+    due_on = milestone.get("due_on")
+    if due_on:
+        return f"{milestone['title']} (due {due_on[:10]})"
+    return milestone["title"]
+
+
 class TakenError(Exception):
     """Something went wrong talking to GitHub."""
 
@@ -1389,6 +1405,17 @@ _ISSUE_PAYLOAD_FIELDS = (
 )
 
 
+def _milestone_facts(milestone):
+    """Reduce a REST milestone object to its title and due date.
+
+    Returns None when the issue has no milestone (the API sends null) or
+    the value is not a milestone object.
+    """
+    if not isinstance(milestone, dict) or not milestone.get("title"):
+        return None
+    return {"title": milestone["title"], "due_on": milestone.get("due_on")}
+
+
 def _issue_facts_from_payload(payload, number):
     """Build check_issue()'s facts dict from a search/issues item.
 
@@ -1411,6 +1438,7 @@ def _issue_facts_from_payload(payload, number):
             "author": (payload["user"] or {}).get("login"),
             "url": payload["html_url"],
             "created_at": payload["created_at"],
+            "milestone": _milestone_facts(payload.get("milestone")),
         }
     except (KeyError, TypeError, AttributeError):
         # Malformed payload: not evidence of anything. The caller falls
@@ -1445,6 +1473,7 @@ def check_issue(owner, repo, number, payload=None):
         "author": (data.get("user") or {}).get("login"),
         "url": data.get("html_url"),
         "created_at": data.get("created_at"),
+        "milestone": _milestone_facts(data.get("milestone")),
     }
 
 

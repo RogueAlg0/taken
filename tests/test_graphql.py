@@ -412,6 +412,7 @@ def test_findings_shape_matches_rest_contract(monkeypatch):
         "author",
         "url",
         "created_at",
+        "milestone",
     }
     assert findings["issue"]["state"] == "open"
     assert findings["issue"]["assignees"] == ["dev"]

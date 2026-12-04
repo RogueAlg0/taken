@@ -18,7 +18,8 @@ GraphQL transport fails, and always available via `--rest` /
 One GraphQL query (`taken/graphql.py::ISSUE_QUERY`) returns every signal
 the verdict needs:
 
-- issue state, title, URL, creation date, author, labels, assignees
+- issue state, title, URL, creation date, author, labels, assignees,
+  milestone title and due date
 - comments (author, body, date, URL) with total count
 - timeline `CrossReferencedEvent` / `ConnectedEvent` items, with linked PR
   number, title, state, merged flag, author, URL, and repo inline (no

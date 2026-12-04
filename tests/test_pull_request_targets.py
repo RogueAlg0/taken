@@ -85,6 +85,7 @@ def test_real_issue_still_returns_facts(monkeypatch, issue, source):
         "author": "alice",
         "url": issue["html_url"],
         "created_at": issue["created_at"],
+        "milestone": None,
     }
     assert api.call_count == (source == "fetched")
 

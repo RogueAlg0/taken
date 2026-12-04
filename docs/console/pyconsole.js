@@ -1,7 +1,8 @@
 /* taken? Pyodide console: a real terminal UI running taken's actual
  * Python code in the visitor's browser. xterm.js handles the display;
- * every `taken ...` line is executed by webshim.run_command() inside
- * Pyodide. This is not a simulation: the checks hit api.github.com live.
+ * every `taken ...` line is executed by webshim.start_command() and
+ * webshim.next_chunk() inside Pyodide. This is not a simulation: the
+ * checks hit api.github.com live.
  */
 (function () {
   var term = new Terminal({
@@ -96,6 +97,29 @@
     term.write('\r\n\x1b[1;32m$\x1b[0m ');
   }
 
+  /* Request budget meter (#221): webshim keeps the X-RateLimit-* numbers
+   * from GitHub's last answer; show them under the terminal. */
+  var budgetEl = document.getElementById('term-budget');
+  function showBudget(json) {
+    if (!budgetEl) return;
+    var b;
+    try {
+      b = JSON.parse(json);
+    } catch (e) {
+      return;
+    }
+    if (b.limit == null || b.remaining == null) {
+      budgetEl.textContent = '';
+      return;
+    }
+    var text = (b.limit - b.remaining) + ' of ' + b.limit + ' requests used this hour';
+    if (b.reset) {
+      text += ', resets at ' +
+        new Date(b.reset * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+    budgetEl.textContent = text;
+  }
+
   out('loading Python runtime (one-time download, ~15 MB)...');
 
   loadPyodide({ indexURL: PYODIDE_URL }).then(function (py) {
@@ -115,6 +139,7 @@
     pyodide.FS.writeFile('/takenweb/transport.py', texts[3]);
     pyodide.FS.writeFile('/takenweb/webshim.py', texts[4]);
     pyodide.runPython("import sys; sys.path.insert(0, '/takenweb'); import webshim");
+    showBudget(pyodide.runPython('webshim.refresh_budget()'));
     ready = true;
     out("ready. taken's real Python code is running in your browser.");
     out('Type "taken --help". Live checks use GitHub\'s public API (60/hour, no login).');
@@ -137,22 +162,91 @@
     if (!/^(taken(\s+(--help|--version|-h))?\s*|--help|--version)$/.test(cmd)) {
       out('\x1b[2mchecking live via GitHub\'s public API...\x1b[0m');
     }
+    running = true;
+    stopRequested = false;
+    try {
+      pyodide.globals.set('__taken_line', line);
+      pyodide.runPython('webshim.start_command(__taken_line)');
+    } catch (e) {
+      out('error: ' + String((e && e.message) || e));
+      finish();
+      return;
+    }
     /* Yield so the line above paints before the synchronous XHR blocks. */
-    setTimeout(function () {
-      var result;
+    setTimeout(pullChunk, 30);
+  }
+
+  /* Streaming output (#220): each next_chunk() call runs at most one issue
+   * check (synchronous XHRs), so the console hands control back to the
+   * browser between chunks. That lets each verdict paint as it lands, with
+   * a dim progress line rewritten in place for the check that runs next. */
+  var running = false;
+  var stopRequested = false;
+  var progressShown = false;
+
+  function clearProgress() {
+    if (progressShown) {
+      term.write('\r\x1b[K');
+      progressShown = false;
+    }
+  }
+
+  function finish() {
+    running = false;
+    try {
+      showBudget(pyodide.runPython('webshim.budget_state()'));
+    } catch (e) {
+      /* the meter is optional */
+    }
+    prompt();
+  }
+
+  function pullChunk() {
+    if (stopRequested) {
       try {
-        pyodide.globals.set('__taken_line', line);
-        result = pyodide.runPython('webshim.run_command(__taken_line)');
+        pyodide.runPython('webshim.stop_command()');
       } catch (e) {
-        result = 'error: ' + String((e && e.message) || e);
+        /* nothing left to stop */
       }
-      out(result);
-      prompt();
-    }, 30);
+      clearProgress();
+      term.write('^C');
+      finish();
+      return;
+    }
+    var chunk;
+    try {
+      chunk = JSON.parse(pyodide.runPython('webshim.next_chunk()'));
+    } catch (e) {
+      clearProgress();
+      out('error: ' + String((e && e.message) || e));
+      finish();
+      return;
+    }
+    clearProgress();
+    if (chunk.lines.length) out(chunk.lines.join('\n'));
+    if (chunk.done) {
+      finish();
+      return;
+    }
+    try {
+      showBudget(pyodide.runPython('webshim.budget_state()'));
+    } catch (e) {
+      /* the meter is optional */
+    }
+    if (chunk.progress) {
+      term.write('\x1b[2m' + chunk.progress + '\x1b[0m');
+      progressShown = true;
+    }
+    setTimeout(pullChunk, 30);
   }
 
   term.onData(function (d) {
     if (!ready) return;
+    if (running) {
+      /* Only Ctrl-C does anything mid-run: it stops before the next issue. */
+      if (d === '\x03') stopRequested = true;
+      return;
+    }
     if (d === '\r') {
       term.write('\r\n');
       var line = buf;
@@ -195,7 +289,7 @@
   /* Hint chips fill the input like a real terminal; the visitor presses enter. */
   document.querySelectorAll('.term-hint code').forEach(function (el) {
     el.addEventListener('click', function () {
-      if (!ready) return;
+      if (!ready || running) return;
       var cmd = el.getAttribute('data-cmd');
       buf = cmd;
       term.write('\r\x1b[K\x1b[1;32m$\x1b[0m ' + cmd);

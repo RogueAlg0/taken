@@ -6,27 +6,27 @@
   "files": [
     {
       "file": "taken/checks.py",
-      "cc": 418,
-      "commits": 66,
-      "hotspot": 27588
+      "cc": 426,
+      "commits": 67,
+      "hotspot": 28542
     },
     {
       "file": "taken/cli.py",
-      "cc": 157,
-      "commits": 52,
-      "hotspot": 8164
+      "cc": 160,
+      "commits": 53,
+      "hotspot": 8480
+    },
+    {
+      "file": "taken/graphql.py",
+      "cc": 225,
+      "commits": 23,
+      "hotspot": 5175
     },
     {
       "file": "taken/discover.py",
       "cc": 147,
       "commits": 35,
       "hotspot": 5145
-    },
-    {
-      "file": "taken/graphql.py",
-      "cc": 222,
-      "commits": 22,
-      "hotspot": 4884
     },
     {
       "file": "taken/health.py",
