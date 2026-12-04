@@ -420,7 +420,9 @@ def discover_candidates(
     language: Annotated[
         str | None,
         Field(
-            description="Only consider repositories in this language. Default: no language filter."
+            # No double quotes: they would break out of the quoted search term (#334).
+            pattern=r'^[^"]*$',
+            description="Only consider repositories in this language. Default: no language filter.",
         ),
     ] = None,
     label: Annotated[
