@@ -111,7 +111,7 @@ query IssueVerdict(
     mergedPRs: pullRequests(states: MERGED, first: 50, after: $prsAfter,
         orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
-      nodes { mergedAt }
+      nodes { mergedAt updatedAt }
     }
     defaultBranchRef {
       target {
@@ -879,7 +879,7 @@ def _paginate_merged_prs(repository, fetch, variables):
     while (
         merged_page.get("hasNextPage")
         and pages < budget.effective_cap(_MAX_MERGE_PAGES, "gql_merge_pages")
-        and _oldest_merged_at(merged) >= cutoff
+        and not _merge_page_stale(merged, cutoff)
     ):
         variables = {**variables, "prsAfter": merged_page.get("endCursor")}
         merged = _refetch(fetch, variables)["mergedPRs"]
@@ -891,7 +891,6 @@ def _paginate_merged_prs(repository, fetch, variables):
                 "pageInfo": merged.get("pageInfo", {}),
             },
         }
-        merged = repository["mergedPRs"]
         merged_page = merged.get("pageInfo") or {}
         pages += 1
     return repository
@@ -994,12 +993,8 @@ def run_checks_with_fallback(
     return findings
 
 
-def _oldest_merged_at(merged):
+def _merge_page_stale(merged, cutoff):
+    """Pages are ordered by update time. An unknown timestamp cannot rule out later merges."""
     nodes = merged.get("nodes", [])
-    if not nodes:
-        return datetime.min.replace(tzinfo=timezone.utc)
-    last = nodes[-1].get("mergedAt") or ""
-    dt = checks._parse_ts(last)
-    if dt is not None:
-        return dt
-    return datetime.min.replace(tzinfo=timezone.utc)
+    oldest = checks._parse_ts(nodes[-1].get("updatedAt")) if nodes else None
+    return oldest is not None and oldest < cutoff
