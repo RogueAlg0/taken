@@ -18,6 +18,11 @@ Notes for maintainers:
   each). Scoring logic is the same (maintainer replied +3, updated in
   last 7 days +2, repo pushed in last 7 days +1).
 - The file cache is disabled; there is no persistent disk in the page.
+- Output streams (#220): pyconsole.js calls start_command() and then
+  next_chunk() until it is done, handing control back to the browser in
+  between, so a scan's verdict lines paint as each check finishes. Each
+  chunk runs at most one issue check. run_command() returns the same
+  chunks joined, for tests and callers that want the whole text.
 - checks.py is a byte-copy of taken/checks.py, so it does
   `from taken import budget, transport` and
   `from taken.verdict import ...`. There is no taken package in the
@@ -310,7 +315,9 @@ offline (no API calls):
 
 Repo scans check each issue live (~8 API requests each). Visitors get
 60 requests/hour, so scans default to 5 issues (max 10). The line under
-the console shows how much of the hour's budget is used."""
+the console shows how much of the hour's budget is used. A scan prints
+each verdict as soon as its check finishes; Ctrl-C stops a scan or
+discover before the next issue."""
 
 # Web live discover: 2 labels x 1 search page each, verify up to 3
 # candidates (~9 requests each). ~30 requests total, inside the 60/hour
@@ -370,8 +377,27 @@ def _score_candidate(findings, updated_at, engaged):
     return points, why
 
 
+def _checking(index, total):
+    """The progress line for check `index` of `total`, None past the last one."""
+    return f"checking {index} of {total}..." if index <= total else None
+
+
+def _drain(chunks):
+    """The whole text of a run, from its (lines, progress) chunks."""
+    return "\n".join(line for lines, _progress in chunks for line in lines)
+
+
 def run_discover_web(limit, language, label, min_contributors, me):
     """Live candidate discovery: search GitHub, verify each, rank GO ones."""
+    return _drain(_discover_chunks(limit, language, label, min_contributors, me))
+
+
+def _discover_chunks(limit, language, label, min_contributors, me):
+    """Yield (lines, progress) chunks for run_discover_web.
+
+    Ranking needs every candidate, so the lines all come in the last chunk;
+    before each candidate's check, a chunk with no lines names it.
+    """
     updated_after = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
     labels = [label] if label else WEB_DISCOVER_LABELS
     candidates, seen = [], set()
@@ -409,9 +435,11 @@ def run_discover_web(limit, language, label, min_contributors, me):
     if not candidates and search_errors and not searched:
         # Every label search failed: total failure stays an error, never a
         # silent empty success.
-        return f"error: live discover failed: {search_errors[0][1]}"
+        yield [f"error: live discover failed: {search_errors[0][1]}"], None
+        return
     ranked = []
-    for owner, repo, number, updated_at in candidates:
+    for index, (owner, repo, number, updated_at) in enumerate(candidates, 1):
+        yield [], _checking(index, len(candidates))
         try:
             findings = checks.run_checks(owner, repo, number, me=me)
         except checks.TakenError:
@@ -437,8 +465,8 @@ def run_discover_web(limit, language, label, min_contributors, me):
         ranked.append((points, updated_at, f"{owner}/{repo}#{number}", why, markers))
     if not ranked:
         out = "no GO candidates found live. Try again later or widen with --language/--label."
-        notes = _search_error_notes(search_errors)
-        return out + ("\n" + "\n".join(notes) if notes else "")
+        yield [out, *_search_error_notes(search_errors)], None
+        return
     ranked.sort(key=lambda r: (r[0], r[1]), reverse=True)
     lines = [
         "taken? --discover",
@@ -450,7 +478,7 @@ def run_discover_web(limit, language, label, min_contributors, me):
     lines.append("")
     lines.append(f"{len(ranked)} GO candidate(s). Only GO verdicts are ranked.")
     lines.extend(_search_error_notes(search_errors))
-    return "\n".join(lines)
+    yield lines, None
 
 
 def _search_error_notes(search_errors):
@@ -477,53 +505,159 @@ def _parse_target(text):
 
 def run_repo_scan(owner, repo, limit, label, me):
     """Scan a repo's open issues and recommend the GO ones."""
+    return _drain(_scan_chunks(owner, repo, limit, label, me))
+
+
+def _scan_chunks(owner, repo, limit, label, me):
+    """Yield (lines, progress) chunks for run_repo_scan, one per checked issue.
+
+    progress names the check that runs when the next chunk is pulled, so the
+    console can show it while that check blocks; None once nothing is left.
+    """
     try:
         issues = checks.list_open_issues(owner, repo, limit=limit, label=label)
     except checks.TakenError as exc:
-        return f"error: {owner}/{repo}: {exc}"
+        yield [f"error: {owner}/{repo}: {exc}"], None
+        return
     if not issues:
-        return f"note: {owner}/{repo}: no open issues found"
-    lines = [
-        f"taken? {owner}/{repo}  (scanning {len(issues)} most recently updated open issues)",
-        "",
-    ]
+        yield [f"note: {owner}/{repo}: no open issues found"], None
+        return
+    total = len(issues)
+    yield (
+        [f"taken? {owner}/{repo}  (scanning {total} most recently updated open issues)", ""],
+        _checking(1, total),
+    )
     gos = []
-    for item in issues:
+    for index, item in enumerate(issues, 1):
         number = item["number"]
         try:
             # The listing already fetched this issue: reuse it instead of
             # refetching per issue (issue #211).
             findings = checks.run_checks(owner, repo, number, me=me, payload=item)
         except checks.TakenError as exc:
-            lines.append(f"ERROR   {owner}/{repo}#{number}  {exc}")
+            yield [f"ERROR   {owner}/{repo}#{number}  {exc}"], _checking(index + 1, total)
             continue
         verdict, reasons = decide(findings)
         first = reasons[0] if reasons else ""
-        lines.append(f"{verdict:7} {owner}/{repo}#{number}  {first}")
         if verdict == "GO":
             gos.append((f"{owner}/{repo}#{number}", checks.friendly_labels(findings)))
-    lines.append("")
+        yield [f"{verdict:7} {owner}/{repo}#{number}  {first}"], _checking(index + 1, total)
     if gos:
         # First-time-friendly issues first: the safest ones to adopt.
         gos.sort(key=lambda item: (not item[1], item[0]))
         noun = "candidate" if len(gos) == 1 else "candidates"
         parts = [f"{target} ({', '.join(labels)})" if labels else target for target, labels in gos]
-        lines.append(f"{len(gos)} GO {noun}: " + ", ".join(parts))
+        yield ["", f"{len(gos)} GO {noun}: " + ", ".join(parts)], None
     else:
-        lines.append("no GO candidates in this scan.")
-    return "\n".join(lines)
+        yield ["", "no GO candidates in this scan."], None
+
+
+def _check_chunks(owner, repo, number, me):
+    """Yield the one chunk of a single issue check."""
+    try:
+        findings = checks.run_checks(owner, repo, number, me=me)
+    except checks.TakenError as e:
+        yield [f"error: {e}"], None
+        return
+    verdict, reasons = decide(findings)
+    yield [format_human(findings, verdict, reasons)], None
 
 
 def run_command(line):
     """Run one console line; return the text to print."""
+    note, kind, args = _plan(line)
+    if kind == "text":
+        return args[0]
+    if kind == "scan":
+        output = run_repo_scan(*args)
+    elif kind == "discover":
+        output = run_discover_web(*args)
+    else:
+        output = _drain(_check_chunks(*args))
+    return _with_note(note, output)
+
+
+# The command pyconsole.js is pulling chunks from, or None (#220).
+_active = None
+
+
+def start_command(line):
+    """Start one console line; pyconsole.js then pulls its output with next_chunk()."""
+    global _active
+    stop_command()
+    note, kind, args = _plan(line)
+    if kind == "text":
+        chunks = iter([([args[0]], None)])
+    elif kind == "scan":
+        chunks = _scan_chunks(*args)
+    elif kind == "discover":
+        chunks = _discover_chunks(*args)
+    else:
+        chunks = _check_chunks(*args)
+    _active = _noted(note, chunks)
+
+
+def _noted(note, chunks):
+    """Put the pre-run note in front of the first chunk.
+
+    A result that comes in one piece gets _with_note as before, so a
+    rate-limit error is not printed under a note that says the same. A
+    scan or discover can't know that yet, so its note goes out first.
+    """
+    first = True
+    for lines, progress in chunks:
+        if first and note:
+            lines = [note, "", *lines] if progress else [_with_note(note, "\n".join(lines))]
+        first = False
+        yield lines, progress
+
+
+def next_chunk():
+    """The next piece of output as JSON: {lines, progress, done}.
+
+    Running it may check one issue. progress, when set, is the line to show
+    while the next call runs; done means the command has finished.
+    """
+    global _active
+    if _active is None:
+        return json.dumps({"lines": [], "progress": None, "done": True})
+    try:
+        lines, progress = next(_active)
+    except StopIteration:
+        _active = None
+        return json.dumps({"lines": [], "progress": None, "done": True})
+    except Exception:
+        _active = None
+        raise
+    return json.dumps({"lines": lines, "progress": progress, "done": False})
+
+
+def stop_command():
+    """Drop the running command (Ctrl-C); no more checks run for it."""
+    global _active
+    if _active is not None:
+        _active.close()
+        _active = None
+
+
+def _plan(line):
+    """(note, kind, args) for one console line.
+
+    kind is "text" (args holds the finished text), "scan", "discover" or
+    "check" (args are the matching run function's arguments).
+    """
     line = line.strip()
     if not line:
-        return ""
+        return "", "text", ("",)
     low = line.lower()
     if low in ("taken --help", "help"):
-        return HELP
+        return "", "text", (HELP,)
     if low == "taken --version":
-        return "taken 0.9.3 (Pyodide build: taken's real Python code, running in your browser)"
+        return (
+            "",
+            "text",
+            ("taken 0.9.3 (Pyodide build: taken's real Python code, running in your browser)",),
+        )
     if low.startswith("taken --discover"):
         discover_rest = low[len("taken --discover") :].strip()
         dlimit = WEB_DISCOVER_DEFAULT
@@ -551,10 +685,10 @@ def run_command(line):
         note = _budget_note(
             dlimit * WEB_DISCOVER_COST, f"--limit {dfit}" if 1 <= dfit < dlimit else None
         )
-        return _with_note(note, run_discover_web(dlimit, dlang, dlabel, dcontributors, dme))
+        return note, "discover", (dlimit, dlang, dlabel, dcontributors, dme)
     m = re.match(r"^taken\s+(.+)$", line, re.I)
     if not m:
-        return 'unknown command. Try "taken --help".'
+        return "", "text", ('unknown command. Try "taken --help".',)
     rest = m.group(1).strip()
     me = None
     me_match = re.search(r"--me\s+(\S+)", rest, re.I)
@@ -573,7 +707,11 @@ def run_command(line):
         rest = re.sub(r'--label\s+("[^"]+"|\S+)', "", rest, flags=re.I).strip()
     target = _parse_target(rest)
     if not target:
-        return "need an issue target: taken owner/repo#123 (or taken owner/repo to scan)"
+        return (
+            "",
+            "text",
+            ("need an issue target: taken owner/repo#123 (or taken owner/repo to scan)",),
+        )
     if target[0] == "repo":
         _, owner, repo = target
         # One request lists the issues, then each one is checked.
@@ -582,12 +720,6 @@ def run_command(line):
         note = _budget_note(
             1 + limit * WEB_CHECK_COST, f"--limit {fit}" if 1 <= fit < limit else None
         )
-        return _with_note(note, run_repo_scan(owner, repo, limit, label, me))
+        return note, "scan", (owner, repo, limit, label, me)
     _, owner, repo, number = target
-    note = _budget_note(WEB_CHECK_COST)
-    try:
-        findings = checks.run_checks(owner, repo, number, me=me)
-    except checks.TakenError as e:
-        return _with_note(note, f"error: {e}")
-    verdict, reasons = decide(findings)
-    return _with_note(note, format_human(findings, verdict, reasons))
+    return _budget_note(WEB_CHECK_COST), "check", (owner, repo, number, me)

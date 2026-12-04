@@ -114,7 +114,7 @@ jobs:
               sys.exit(1)
           if f"taken {pkg} (Pyodide" not in shim:
               print(f"::error::docs/console/py/webshim.py version string does not match pyproject.toml ({pkg})")
-              print("Update the hardcoded version in the 'taken --version' branch of run_command().")
+              print("Update the hardcoded version in the 'taken --version' branch of _plan().")
               sys.exit(1)
           print(f"webshim version matches pyproject ({pkg})")
           EOF
