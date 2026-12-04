@@ -38,4 +38,4 @@ jobs:
         run: uv run --frozen --with pytest-cov pytest --cov=taken --cov-report=xml
       - name: SonarQube Cloud scan
         if: env.SONAR_TOKEN != ''
-        uses: sonarsource/sonarqube-scan-action@59202af334b4ba7b5db01b701b8e79f8b3bef0f4 # v8
+        uses: sonarsource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8
