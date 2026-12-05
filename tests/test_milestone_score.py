@@ -58,12 +58,20 @@ def test_score_ceiling_matrix():
         assert discover._score_ceiling(updated_at, OPEN) == base + 1
 
 
-@pytest.mark.parametrize("updated_at", [ts(0), ts(7), ts(8), ts(400), "bad", "", None])
+def _when(value):
+    """Days ago as a timestamp; anything else is passed through as is."""
+    return ts(value) if isinstance(value, int) else value
+
+
+# Ages in days, not timestamps: parameter ids must not change between
+# pytest-xdist workers collecting a second apart.
+@pytest.mark.parametrize("updated", [0, 7, 8, 400, "bad", "", None])
 @pytest.mark.parametrize("milestone", [OPEN, CLOSED, None])
 @pytest.mark.parametrize("engaged", [True, False])
-@pytest.mark.parametrize("pushed_at", [ts(0), ts(30), ""])
-def test_ceiling_is_never_below_the_score(updated_at, milestone, engaged, pushed_at):
-    findings = {"repo_health": {"pushed_at": pushed_at}}
+@pytest.mark.parametrize("pushed", [0, 30, ""])
+def test_ceiling_is_never_below_the_score(updated, milestone, engaged, pushed):
+    updated_at = _when(updated)
+    findings = {"repo_health": {"pushed_at": _when(pushed)}}
     points, _ = discover.score_candidate(findings, updated_at, engaged, milestone)
     assert points <= discover._score_ceiling(updated_at, milestone)
 
