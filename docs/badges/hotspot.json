@@ -18,9 +18,9 @@
     },
     {
       "file": "taken/graphql.py",
-      "cc": 225,
-      "commits": 23,
-      "hotspot": 5175
+      "cc": 224,
+      "commits": 24,
+      "hotspot": 5376
     },
     {
       "file": "taken/discover.py",

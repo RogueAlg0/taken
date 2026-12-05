@@ -426,6 +426,31 @@ def test_findings_shape_matches_rest_contract(monkeypatch):
     assert findings["repo_health"]["contributors"] == 2  # dev + anon@x
 
 
+@pytest.mark.parametrize("updated", ["recent", "malformed", None, "old"])
+def test_merge_pagination_uses_update_time(updated):
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(days=40)).isoformat()
+    recent = (now - timedelta(days=2)).isoformat()
+    updated_at = {"recent": (now - timedelta(days=1)).isoformat(), "old": old}.get(updated, updated)
+    first = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "next"},
+        "nodes": [{"mergedAt": old, "updatedAt": updated_at}] * 50,
+    }
+    second = {
+        "pageInfo": {"hasNextPage": False},
+        "nodes": [{"mergedAt": recent, "updatedAt": recent}],
+    }
+    fetch = mock.Mock(return_value=_payload(_repo_node(mergedPRs=second)))
+    result = graphql._paginate_merged_prs(_repo_node(mergedPRs=first), fetch, {})
+    cutoff = now - timedelta(days=checks.HEALTH_WINDOW_DAYS)
+    if updated == "old":
+        fetch.assert_not_called()
+        assert graphql._count_recent_merges(result, cutoff) == 0
+    else:
+        fetch.assert_called_once_with(graphql.ISSUE_QUERY, {"prsAfter": "next"})
+        assert graphql._count_recent_merges(result, cutoff) == 1
+
+
 def test_verdict_matches_rest_findings(monkeypatch):
     findings = _run_with_fake_transport(monkeypatch, _payload())
     rest_findings = {
