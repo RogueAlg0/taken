@@ -151,8 +151,10 @@ signal no aggregator filters on: maintainer responsiveness.
       6  octocat/hello-world#42  maintainer replied; updated 1d ago; repo pushed 0d ago
       4  octocat/other-repo#7    updated 3d ago; repo pushed 2d ago
 
-Each line explains its own score. Candidates are verified in parallel
-(8 workers by default; `--jobs N` tunes it).
+Each line explains its own score. An open milestone on the issue adds one
+point (`milestoned: v1.0`); a closed one scores nothing and shows as
+`(closed)`. Candidates are verified in parallel (8 workers by default;
+`--jobs N` tunes it).
 
 Before verifying, discover checks your rate limit. When the pool may need more
 calls than you have left, it prints a warning to stderr with the estimate, the

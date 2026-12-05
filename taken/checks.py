@@ -389,6 +389,29 @@ def welcoming_signals(findings):
     return signals
 
 
+def milestone_text(milestone):
+    """One line for a milestone, or None when there is none.
+
+    Takes the findings shape or a raw REST milestone object. A closed
+    milestone is still shown, marked "(closed)": the maintainer did triage
+    the issue, but that plan is over.
+    """
+    if not isinstance(milestone, dict) or not milestone.get("title"):
+        return None
+    text = milestone["title"]
+    due_on = milestone.get("due_on")
+    if due_on:
+        text += f" (due {due_on[:10]})"
+    if _milestone_state(milestone) == "closed":
+        text += " (closed)"
+    return text
+
+
+def milestone_is_open(milestone):
+    """True when there is a milestone and its state is open."""
+    return milestone_text(milestone) is not None and _milestone_state(milestone) == "open"
+
+
 def milestone_summary(findings):
     """One-line milestone summary for the issue, or None when it has none.
 
@@ -396,13 +419,7 @@ def milestone_summary(findings):
     planned for the issue. It comes from the issue payload the check suite
     already fetches, so this adds no extra API calls.
     """
-    milestone = (findings.get("issue") or {}).get("milestone")
-    if not milestone or not milestone.get("title"):
-        return None
-    due_on = milestone.get("due_on")
-    if due_on:
-        return f"{milestone['title']} (due {due_on[:10]})"
-    return milestone["title"]
+    return milestone_text((findings.get("issue") or {}).get("milestone"))
 
 
 class TakenError(Exception):
@@ -1405,15 +1422,28 @@ _ISSUE_PAYLOAD_FIELDS = (
 )
 
 
+def _milestone_state(milestone):
+    """The milestone state as "open" or "closed", or None when it is missing.
+
+    REST sends lowercase, GraphQL sends OPEN/CLOSED.
+    """
+    state = milestone.get("state")
+    return state.lower() if isinstance(state, str) and state else None
+
+
 def _milestone_facts(milestone):
-    """Reduce a REST milestone object to its title and due date.
+    """Reduce a REST milestone object to its title, due date and state.
 
     Returns None when the issue has no milestone (the API sends null) or
     the value is not a milestone object.
     """
     if not isinstance(milestone, dict) or not milestone.get("title"):
         return None
-    return {"title": milestone["title"], "due_on": milestone.get("due_on")}
+    return {
+        "title": milestone["title"],
+        "due_on": milestone.get("due_on"),
+        "state": _milestone_state(milestone),
+    }
 
 
 def _issue_facts_from_payload(payload, number):

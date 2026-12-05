@@ -259,8 +259,14 @@ def _days_ago(iso_ts):
     return max(0, (datetime.now(timezone.utc) - dt).days)
 
 
-def score_candidate(findings, updated_at, engaged):
-    """Explainable score. Returns (points, [reasons])."""
+def score_candidate(findings, updated_at, engaged, milestone=None):
+    """Explainable score. Returns (points, [reasons]).
+
+    `milestone` is the search item's milestone, passed in like `updated_at`
+    so _score_ceiling reads the same value before the candidate is verified.
+    An open milestone is a maintainer's plan for the issue: +1. A closed or
+    missing one scores nothing.
+    """
     points = 0
     why = []
     if engaged:
@@ -274,21 +280,29 @@ def score_candidate(findings, updated_at, engaged):
     if push_days is not None and push_days <= 7:
         points += 1
         why.append(f"repo pushed {push_days}d ago")
+    if checks.milestone_is_open(milestone):
+        points += 1
+        why.append(f"milestoned: {checks.milestone_text(milestone)}")
     if not why:
         why.append("passed verification")
     return points, why
 
 
-def _score_ceiling(updated_at):
-    """Max score a candidate can still reach, from its known updated_at.
+def _score_ceiling(updated_at, milestone=None):
+    """Max score a candidate can still reach, from its search item.
 
     score_candidate awards at most 3 (maintainer reply) + 2 (updated within
-    7 days) + 1 (repo pushed within 7 days). The +2 recency points are gone
-    for candidates updated more than 7 days ago. An unparseable timestamp
-    is conservatively treated as fresh (ceiling 6): never assume stale.
+    7 days) + 1 (repo pushed within 7 days) + 1 (open milestone). The +2
+    recency points are gone for candidates updated more than 7 days ago.
+    An unparseable timestamp is conservatively treated as fresh: never
+    assume stale. The milestone comes from the same search item the score
+    reads, so its point is known exactly.
     """
     age_days = _days_ago(updated_at)
-    return 6 if age_days is None or age_days <= 7 else 4
+    ceiling = 6 if age_days is None or age_days <= 7 else 4
+    if checks.milestone_is_open(milestone):
+        ceiling += 1
+    return ceiling
 
 
 def _verify_candidate(
@@ -368,7 +382,7 @@ def _verify_candidate(
     except checks.TakenError as exc:
         return None, exc  # one bad comments fetch must not abort the run
     engaged = maintainer_engaged(findings["issue"], comments, me=me)
-    points, why = score_candidate(findings, item.get("updated_at"), engaged)
+    points, why = score_candidate(findings, item.get("updated_at"), engaged, item.get("milestone"))
     return {
         "target": f"{owner}/{repo}#{number}",
         "score": points,
@@ -590,7 +604,7 @@ class _RollingVerifier:
         self.stopped_early = False
         self.banked_scores = []
         self.ceilings = {
-            idx: _score_ceiling(item.get("updated_at"))
+            idx: _score_ceiling(item.get("updated_at"), item.get("milestone"))
             for idx, (_, _, _, item) in enumerate(candidates)
         }
         self.in_flight = {}

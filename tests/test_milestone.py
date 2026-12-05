@@ -68,6 +68,16 @@ def test_milestone_summary_without_due_date():
     assert checks.milestone_summary(findings) == "Backlog"
 
 
+def test_milestone_summary_marks_closed():
+    closed = {"title": "v0.9", "due_on": "2026-11-01T08:00:00Z", "state": "closed"}
+    findings = {"issue": {"milestone": closed}}
+    assert checks.milestone_summary(findings) == "v0.9 (due 2026-11-01) (closed)"
+    closed = {"title": "Backlog", "due_on": None, "state": "closed"}
+    assert checks.milestone_summary({"issue": {"milestone": closed}}) == "Backlog (closed)"
+    still_open = {"title": "v1.0", "due_on": None, "state": "open"}
+    assert checks.milestone_summary({"issue": {"milestone": still_open}}) == "v1.0"
+
+
 def test_milestone_summary_none_when_absent():
     assert checks.milestone_summary({"issue": {"milestone": None}}) is None
     assert checks.milestone_summary({"issue": {}}) is None
@@ -78,7 +88,11 @@ def test_rest_get_extracts_milestone(monkeypatch):
     calls = []
     monkeypatch.setattr(checks, "gh_api", make_fake(issue_response(MILESTONE), calls))
     facts = checks.check_issue("octo", "repo", 1)
-    assert facts["milestone"] == {"title": "v1.0", "due_on": "2026-12-01T08:00:00Z"}
+    assert facts["milestone"] == {
+        "title": "v1.0",
+        "due_on": "2026-12-01T08:00:00Z",
+        "state": "open",
+    }
     assert calls == ["repos/octo/repo/issues/1"]
 
 
@@ -91,19 +105,33 @@ def test_search_payload_extracts_milestone_without_a_get(monkeypatch):
     calls = []
     monkeypatch.setattr(checks, "gh_api", make_fake(issue_response(MILESTONE), calls))
     facts = checks.check_issue("octo", "repo", 1, payload=issue_response(MILESTONE))
-    assert facts["milestone"] == {"title": "v1.0", "due_on": "2026-12-01T08:00:00Z"}
+    assert facts["milestone"] == {
+        "title": "v1.0",
+        "due_on": "2026-12-01T08:00:00Z",
+        "state": "open",
+    }
     assert calls == []  # the search item already carried it
 
 
 def test_graphql_maps_milestone_to_rest_shape():
-    node = {"milestone": {"title": "v1.0", "dueOn": "2026-12-01T08:00:00Z"}}
+    node = {"milestone": {"title": "v1.0", "dueOn": "2026-12-01T08:00:00Z", "state": "OPEN"}}
     facts = graphql._map_issue(node, 1)
-    assert facts["milestone"] == {"title": "v1.0", "due_on": "2026-12-01T08:00:00Z"}
+    assert facts["milestone"] == {
+        "title": "v1.0",
+        "due_on": "2026-12-01T08:00:00Z",
+        "state": "open",
+    }
     assert graphql._map_issue({"milestone": None}, 1)["milestone"] is None
 
 
+def test_graphql_lowercases_milestone_state():
+    closed = {"title": "v0.9", "dueOn": None, "state": "CLOSED"}
+    assert graphql._map_milestone(closed) == {"title": "v0.9", "due_on": None, "state": "closed"}
+    assert graphql._map_milestone({"title": "v1.0"})["state"] is None
+
+
 def test_graphql_query_requests_milestone():
-    assert "milestone { title dueOn }" in graphql.ISSUE_QUERY
+    assert "milestone { title dueOn state }" in graphql.ISSUE_QUERY
 
 
 def _findings(milestone):
@@ -159,7 +187,32 @@ def test_single_issue_json_carries_milestone(monkeypatch, capsys):
     assert data["findings"]["issue"]["milestone"] == {
         "title": "v1.0",
         "due_on": "2026-12-01T08:00:00Z",
+        "state": "open",
     }
+
+
+def test_closed_milestone_in_json_and_human_output(monkeypatch, capsys):
+    closed = dict(MILESTONE, state="closed")
+    monkeypatch.setattr(checks, "gh_api", make_fake(issue_response(closed), []))
+    main(["octo/repo#1", "--rest", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert data["findings"]["issue"]["milestone"]["state"] == "closed"
+    checks._MEM_CACHE.clear()
+    main(["octo/repo#1", "--rest"])
+    lines = capsys.readouterr().out.splitlines()
+    assert "  milestone: v1.0 (due 2026-12-01) (closed)" in lines
+
+
+def test_discover_line_marks_closed_milestone():
+    result = {
+        "score": 2,
+        "target": "octo/repo#1",
+        "why": ["updated 1d ago"],
+        "friendly_labels": [],
+        "welcoming": [],
+        "findings": _findings({"title": "v1.0", "due_on": None, "state": "closed"}),
+    }
+    assert format_discover_line(result).endswith("[milestone: v1.0 (closed)]")
 
 
 def test_discover_shows_milestone_with_no_extra_calls(monkeypatch, capsys):
