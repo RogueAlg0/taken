@@ -74,7 +74,7 @@ query IssueVerdict(
       url
       createdAt
       author { login }
-      milestone { title dueOn }
+      milestone { title dueOn state }
       assignees(first: 20) { nodes { login } }
       labels(first: 100, after: $labelsAfter) {
         totalCount
@@ -584,10 +584,17 @@ def thread_session():
 
 
 def _map_milestone(milestone):
-    """Map a GraphQL milestone to the REST findings shape (dueOn -> due_on)."""
+    """Map a GraphQL milestone to the REST findings shape.
+
+    dueOn becomes due_on, and OPEN/CLOSED become open/closed.
+    """
     if not milestone or not milestone.get("title"):
         return None
-    return {"title": milestone["title"], "due_on": milestone.get("dueOn")}
+    return {
+        "title": milestone["title"],
+        "due_on": milestone.get("dueOn"),
+        "state": checks._milestone_state(milestone),
+    }
 
 
 def _map_issue(issue_node, number):

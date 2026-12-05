@@ -357,8 +357,11 @@ def _maintainer_engaged(issue, comments, me=None):
     return False
 
 
-def _score_candidate(findings, updated_at, engaged):
-    """Same explainable score as taken/discover.py."""
+def _score_candidate(findings, updated_at, engaged, milestone=None):
+    """Same explainable score as taken/discover.py.
+
+    `milestone` is the search item's milestone; an open one scores +1.
+    """
     points = 0
     why = []
     if engaged:
@@ -372,6 +375,9 @@ def _score_candidate(findings, updated_at, engaged):
     if push_days is not None and push_days <= 7:
         points += 1
         why.append(f"repo pushed {push_days}d ago")
+    if checks.milestone_is_open(milestone):
+        points += 1
+        why.append(f"milestoned: {checks.milestone_text(milestone)}")
     if not why:
         why.append("passed verification")
     return points, why
@@ -427,7 +433,15 @@ def _discover_chunks(limit, language, label, min_contributors, me):
             if key in seen:
                 continue
             seen.add(key)
-            candidates.append((owner, repo, item.get("number"), item.get("updated_at") or ""))
+            candidates.append(
+                (
+                    owner,
+                    repo,
+                    item.get("number"),
+                    item.get("updated_at") or "",
+                    item.get("milestone"),
+                )
+            )
             if len(candidates) >= limit:
                 break
         if len(candidates) >= limit:
@@ -438,7 +452,7 @@ def _discover_chunks(limit, language, label, min_contributors, me):
         yield [f"error: live discover failed: {search_errors[0][1]}"], None
         return
     ranked = []
-    for index, (owner, repo, number, updated_at) in enumerate(candidates, 1):
+    for index, (owner, repo, number, updated_at, milestone) in enumerate(candidates, 1):
         yield [], _checking(index, len(candidates))
         try:
             findings = checks.run_checks(owner, repo, number, me=me)
@@ -455,13 +469,13 @@ def _discover_chunks(limit, language, label, min_contributors, me):
         except checks.TakenError:
             comments = []
         engaged = _maintainer_engaged(findings["issue"], comments, me=me)
-        points, why = _score_candidate(findings, updated_at, engaged)
+        points, why = _score_candidate(findings, updated_at, engaged, milestone)
         markers = "".join(
             f" [{m}]" for m in checks.friendly_labels(findings) + checks.welcoming_signals(findings)
         )
-        milestone = checks.milestone_summary(findings)
-        if milestone:
-            markers += f" [milestone: {milestone}]"
+        summary = checks.milestone_summary(findings)
+        if summary:
+            markers += f" [milestone: {summary}]"
         ranked.append((points, updated_at, f"{owner}/{repo}#{number}", why, markers))
     if not ranked:
         out = "no GO candidates found live. Try again later or widen with --language/--label."

@@ -12,10 +12,13 @@ from datetime import datetime, timedelta, timezone
 
 from taken import checks, discover
 
+OPEN_MILESTONE = {"title": "v1.0", "due_on": None, "state": "open"}
+CLOSED_MILESTONE = {"title": "v0.9", "due_on": None, "state": "closed"}
 
-def _item(number, days_ago):
+
+def _item(number, days_ago, milestone=None):
     updated = (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"number": number, "updated_at": updated}
+    return {"number": number, "updated_at": updated, "milestone": milestone}
 
 
 def _entry(number, score, updated_at):
@@ -32,17 +35,19 @@ def _entry(number, score, updated_at):
     }
 
 
-def _stub(monkeypatch, plan):
+def _stub(monkeypatch, plan, milestones=None):
     """Stub _collect_candidates and _verify_candidate.
 
     plan: [(number, days_ago, outcome)] in pool order, where outcome is a
     GO score (int), "error" (TakenError), or "filtered" (not a GO verdict).
+    milestones: {number: milestone} for search items that carry one.
     Returns the numbers _verify_candidate was called with, in call order.
     """
     calls = []
+    milestones = milestones or {}
 
     def fake_collect(labels, language, updated_after):
-        pool = [("o", "r", n, _item(n, d)) for n, d, _ in plan]
+        pool = [("o", "r", n, _item(n, d, milestones.get(n))) for n, d, _ in plan]
         return (pool, [(",".join(labels), len(pool))], [])
 
     def fake_verify(
@@ -83,6 +88,38 @@ def test_score_ceiling_boundaries():
     assert discover._score_ceiling("not-a-date") == 6
     assert discover._score_ceiling(None) == 6
     assert discover._score_ceiling("") == 6
+    # An open milestone adds its point to either ceiling (issue #604).
+    assert discover._score_ceiling(ts(0), OPEN_MILESTONE) == 7
+    assert discover._score_ceiling(ts(8), OPEN_MILESTONE) == 5
+    assert discover._score_ceiling("not-a-date", OPEN_MILESTONE) == 7
+    assert discover._score_ceiling(ts(0), CLOSED_MILESTONE) == 6
+    assert discover._score_ceiling(ts(8), CLOSED_MILESTONE) == 4
+
+
+def test_no_early_stop_while_stale_open_milestone_remains(monkeypatch):
+    # Candidate 3 is stale but milestoned (ceiling 5): it could still tie a
+    # banked 5, and only a strictly higher bank decides the ranking, so it
+    # must be verified before the stop fires. Candidate 4 is stale with no
+    # milestone (ceiling 4) and is never submitted.
+    calls = _stub(
+        monkeypatch,
+        [(1, 1, 5), (2, 2, 5), (3, 40, 1), (4, 40, 1)],
+        milestones={3: OPEN_MILESTONE},
+    )
+    results = discover.discover(discover.DiscoverOptions(limit=2, jobs=1))
+    assert calls == [1, 2, 3]
+    assert [r["target"] for r in results] == ["o/r#1", "o/r#2"]
+
+
+def test_closed_milestone_leaves_a_stale_ceiling_alone(monkeypatch):
+    calls = _stub(
+        monkeypatch,
+        [(1, 1, 5), (2, 2, 5), (3, 40, 1), (4, 40, 1)],
+        milestones={3: CLOSED_MILESTONE},
+    )
+    results = discover.discover(discover.DiscoverOptions(limit=2, jobs=1))
+    assert calls == [1, 2]
+    assert results.verified == 2
 
 
 def test_early_stop_fires_when_top_limit_decided(monkeypatch):
