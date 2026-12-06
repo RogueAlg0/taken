@@ -6,33 +6,33 @@
   "files": [
     {
       "file": "taken/checks.py",
-      "cc": 433,
-      "commits": 68,
-      "hotspot": 29444
+      "cc": 472,
+      "commits": 69,
+      "hotspot": 32568
     },
     {
       "file": "taken/cli.py",
-      "cc": 160,
-      "commits": 53,
-      "hotspot": 8480
+      "cc": 162,
+      "commits": 54,
+      "hotspot": 8748
     },
     {
       "file": "taken/graphql.py",
-      "cc": 224,
-      "commits": 25,
-      "hotspot": 5600
+      "cc": 231,
+      "commits": 26,
+      "hotspot": 6006
     },
     {
       "file": "taken/discover.py",
-      "cc": 149,
-      "commits": 36,
-      "hotspot": 5364
+      "cc": 154,
+      "commits": 37,
+      "hotspot": 5698
     },
     {
       "file": "taken/health.py",
-      "cc": 109,
-      "commits": 6,
-      "hotspot": 654
+      "cc": 112,
+      "commits": 7,
+      "hotspot": 784
     },
     {
       "file": "taken/transport.py",
