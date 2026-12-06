@@ -226,6 +226,25 @@ def repo_of(search_item):
     return url[-2], url[-1]
 
 
+def _maintainer_comment(comment, issue_author_id, me_id):
+    """True when a comment counts as maintainer engagement.
+
+    The commenter must be identifiable, not a bot, not the issue author,
+    and not the invoker (--me); only then does the author_association
+    decide.
+    """
+    user = comment.get("user") or {}
+    login = user.get("login") or ""
+    commenter_id = checks._user_id(user)
+    if not login or commenter_id is None or login.endswith("[bot]"):
+        return False
+    if issue_author_id is not None and commenter_id == issue_author_id:
+        return False
+    if me_id is not None and commenter_id == me_id:
+        return False
+    return comment.get("author_association") in MAINTAINER_ASSOCIATIONS
+
+
 def maintainer_engaged(issue, comments, me=None):
     """Heuristic: a maintainer, not the author, you, or a bot, commented.
 
@@ -240,19 +259,7 @@ def maintainer_engaged(issue, comments, me=None):
         # fail closed rather than guessing author identity from login.
         return False
     me_id = checks._parse_me_id(me)
-    for comment in comments:
-        user = comment.get("user") or {}
-        login = user.get("login") or ""
-        commenter_id = checks._user_id(user)
-        if not login or commenter_id is None or login.endswith("[bot]"):
-            continue
-        if issue_author_id is not None and commenter_id == issue_author_id:
-            continue
-        if me_id is not None and commenter_id == me_id:
-            continue
-        if comment.get("author_association") in MAINTAINER_ASSOCIATIONS:
-            return True
-    return False
+    return any(_maintainer_comment(comment, issue_author_id, me_id) for comment in comments)
 
 
 def _days_ago(iso_ts):

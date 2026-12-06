@@ -382,6 +382,27 @@ def _comment_budget_spent():
     return _api_calls_used() >= max(hourly - HEALTH_BUDGET_RESERVE, 0)
 
 
+def _fetch_issue_events(owner, repo, item, report):
+    """Comment events for one issue, or None when the issue is skipped.
+
+    A zero-comment listing owes no fetch, so a spent budget never skips
+    it. A spent budget or a failed fetch records the issue on the report
+    and skips it, keeping the rest of the report.
+    """
+    number = item["number"]
+    if not item.get("comments"):
+        return []
+    if _comment_budget_spent():
+        report.comment_fetch_skipped.append(number)
+        return None
+    try:
+        comments, _truncated = checks.fetch_comments(owner, repo, number)
+    except checks.TakenError:
+        report.comment_fetch_errors.append(number)
+        return None
+    return _comment_events(comments)
+
+
 def repo_health(owner, repo, options=None, me=None, now=None):
     """Build the maintainer health report for a repo. Read-only.
 
@@ -410,27 +431,12 @@ def repo_health(owner, repo, options=None, me=None, now=None):
     me_id = None
     me_resolved = me is None
     for item in issues:
-        number = item["number"]
-        if not item.get("comments"):
-            # The listing already says zero comments: no fetch needed,
-            # so a spent budget must not skip this issue either.
-            events = []
-        elif _comment_budget_spent():
-            # Degrade gracefully: skip the remaining comment fetches but
-            # keep every section the listing alone can feed.
-            report.comment_fetch_skipped.append(number)
+        events = _fetch_issue_events(owner, repo, item, report)
+        if events is None:
             continue
-        else:
-            try:
-                comments, _truncated = checks.fetch_comments(owner, repo, number)
-            except checks.TakenError:
-                # Fail that issue closed; keep the rest of the report.
-                report.comment_fetch_errors.append(number)
-                continue
-            events = _comment_events(comments)
-            if not me_resolved and events:
-                me_id = checks.resolve_me_id(me)
-                me_resolved = True
+        if not me_resolved and events:
+            me_id = checks.resolve_me_id(me)
+            me_resolved = True
         waiting, quiet = _scan_issue_claims(item, events, options, me_id, now)
         report.waiting_claims.extend(waiting)
         report.quiet_claims.extend(quiet)
