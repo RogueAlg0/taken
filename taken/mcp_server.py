@@ -337,7 +337,6 @@ def scan_repo(
     effective_parameters = {"limit": limit, "label": label, "me": me, "thresholds": thresholds}
     try:
         issues = checks.list_open_issues(owner, repo, limit=limit, label=label)
-        me_id = checks.resolve_me_id(me) if (me is not None and issues) else None
     except (checks.TakenError, subprocess.TimeoutExpired) as exc:
         return {
             "target": f"{owner}/{repo}",
@@ -362,7 +361,7 @@ def scan_repo(
                 owner,
                 repo,
                 item["number"],
-                me=me_id,
+                me=me,
                 mode=mode,
                 payload=item,
                 thresholds=thresholds,
@@ -421,9 +420,7 @@ def discover_candidates(
     language: Annotated[
         str | None,
         Field(
-            # No double quotes: they would break out of the quoted search term (#334).
-            pattern=r'^[^"]*$',
-            description="Only consider repositories in this language. Default: no language filter.",
+            description="Only consider repositories in this language. Default: no language filter."
         ),
     ] = None,
     label: Annotated[
@@ -520,7 +517,7 @@ def discover_candidates(
             thresholds=thresholds,
         )
         results = discover.discover(options)
-    except (checks.TakenError, subprocess.TimeoutExpired) as exc:
+    except (checks.TakenError, ValueError, subprocess.TimeoutExpired) as exc:
         return {"effective_parameters": effective_parameters, **_error_payload(exc)}
     return {
         "effective_parameters": effective_parameters,
