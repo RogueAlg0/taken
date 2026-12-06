@@ -363,9 +363,7 @@ def _maintainer_engaged(issue, comments, me=None):
     if issue_author_id is None and issue.get("author"):
         return False
     me_id = checks._parse_me_id(me)
-    return any(
-        _maintainer_comment(comment, issue_author_id, me_id) for comment in comments
-    )
+    return any(_maintainer_comment(comment, issue_author_id, me_id) for comment in comments)
 
 
 def _score_candidate(findings, updated_at, engaged, milestone=None):

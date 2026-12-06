@@ -259,9 +259,7 @@ def maintainer_engaged(issue, comments, me=None):
         # fail closed rather than guessing author identity from login.
         return False
     me_id = checks._parse_me_id(me)
-    return any(
-        _maintainer_comment(comment, issue_author_id, me_id) for comment in comments
-    )
+    return any(_maintainer_comment(comment, issue_author_id, me_id) for comment in comments)
 
 
 def _days_ago(iso_ts):
