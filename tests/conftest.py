@@ -21,6 +21,7 @@ def _isolate_global_state():
     checks._IDENTITY_FETCHED = False
     checks._IDENTITY_FETCHED_AT = None
     checks._MEM_CACHE.clear()
+    checks._CALL_BUDGET = None
     checks.reset_api_stats()
     yield
     budget.reset()
@@ -29,4 +30,5 @@ def _isolate_global_state():
     checks._IDENTITY_FETCHED = False
     checks._IDENTITY_FETCHED_AT = None
     checks._MEM_CACHE.clear()
+    checks._CALL_BUDGET = None
     checks.reset_api_stats()
