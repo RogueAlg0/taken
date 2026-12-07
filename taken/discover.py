@@ -11,7 +11,7 @@ import concurrent.futures
 import dataclasses
 import random
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -20,8 +20,9 @@ from .verdict import GO, decide
 
 SEARCH_LABELS = ["good first issue", "good-first-issue", "beginner friendly", "help wanted"]
 SEARCH_PER_PAGE = 50
-# GitHub's search API returns at most 100 rows per page.
+# GitHub's search API returns at most 100 rows per page and 1000 results total.
 SEARCH_MAX_PER_PAGE = 100
+SEARCH_MAX_RESULTS = 1000
 # Baseline verify-pool size; the authenticated budget tier raises it
 # (see taken/budget.py).
 VERIFY_POOL = 40
@@ -76,6 +77,17 @@ class DiscoverOptions:
         verification starts, once per rate-limit budget that looks too
         small for the verify pool (issue #156). The run goes ahead either
         way. discover only fetches `rate_limit` when this is set.
+    labels: sequence or comma-separated string of issue labels to OR in
+        the search query (None: use `label` or SEARCH_LABELS).
+    pool: verify-pool size override (None: 40 anonymous / 80 logged in).
+        Anonymous tier caps pool size at VERIFY_POOL (40).
+    stop_after: stop verifying once this many GO candidates are ranked
+        (None: no GO-count cap).
+    budget_calls: hard cap on API calls for the run; stops gracefully
+        with partial ranked results when hit (None: uncapped).
+    two_phase: run cheap decisive checks across candidates before repo
+        health/AI policy checks (None: enabled when authenticated,
+        disabled on anonymous tier).
     """
 
     limit: int = 10
@@ -91,6 +103,11 @@ class DiscoverOptions:
     allocation: str = "bandit"
     explore_floor: float = 0.15
     on_budget_warning: Callable | None = None
+    labels: Sequence[str] | str | None = None
+    pool: int | None = None
+    stop_after: int | None = None
+    budget_calls: int | None = None
+    two_phase: bool | None = None
 
 
 def _uses_graphql(mode):
@@ -98,7 +115,7 @@ def _uses_graphql(mode):
     return mode in ("graphql", "persistent")
 
 
-def budget_warnings(snapshot, candidates, mode):
+def budget_warnings(snapshot, candidates, mode, budget_calls=None):
     """Warn when the rate-limit snapshot looks short for verifying `candidates`.
 
     `snapshot` is checks.rate_limit_snapshot() (None when unavailable);
@@ -120,8 +137,9 @@ def budget_warnings(snapshot, candidates, mode):
         needs = [("core", needed, "REST calls")]
     warnings = []
     for bucket, needed, unit in needs:
+        capped_needed = min(needed, max(0, budget_calls)) if budget_calls is not None else needed
         remaining = snapshot.get(f"{bucket}_remaining")
-        if not isinstance(remaining, int) or remaining >= needed:
+        if not isinstance(remaining, int) or remaining >= capped_needed:
             continue
         reset = snapshot.get(f"{bucket}_reset") or "an unknown time"
         warnings.append(
@@ -134,6 +152,17 @@ def budget_warnings(snapshot, candidates, mode):
 def _verify_pool_size():
     """Candidates fully verified per run: baseline, raised when logged in."""
     return budget.effective_cap(VERIFY_POOL, "discover_pool")
+
+
+def _resolve_pool_size(pool=None):
+    """Effective verify-pool size; anonymous tier stays capped at VERIFY_POOL."""
+    tier_pool = _verify_pool_size()
+    if pool is None:
+        return tier_pool
+    requested = max(0, pool)
+    if not budget.is_authenticated():
+        return min(requested, tier_pool)
+    return min(requested, SEARCH_MAX_RESULTS)
 
 
 def _combined_page_size(pool_size):
@@ -174,6 +203,38 @@ def check_label(label):
         raise ValueError(
             f"label {label!r} contains a double quote, which a search query can't hold"
         )
+
+
+def parse_labels(value):
+    """Normalize a comma-separated string or sequence of labels and validate each.
+
+    Returns a deduplicated list preserving order. Raises ValueError when no
+    non-empty label remains or when any label contains a double quote.
+    """
+    raw = value.split(",") if isinstance(value, str) else list(value)
+    labels = []
+    seen = set()
+    for entry in raw:
+        lab = entry.strip()
+        if not lab:
+            continue
+        check_label(lab)
+        if lab not in seen:
+            seen.add(lab)
+            labels.append(lab)
+    if not labels:
+        raise ValueError("must contain at least one label")
+    return labels
+
+
+def _resolve_labels(options):
+    if options.labels is not None and options.label is not None:
+        raise ValueError("specify either label or labels, not both")
+    if options.labels is not None:
+        return parse_labels(options.labels)
+    if options.label:
+        return [options.label]
+    return list(SEARCH_LABELS)
 
 
 def check_language(language):
@@ -318,6 +379,27 @@ def _score_ceiling(updated_at, milestone=None):
     return ceiling
 
 
+def _build_entry(owner, repo, number, item, findings, reasons, verdict, engaged_comments, me):
+    """Score a verified GO candidate and build its ranked output dict."""
+    if engaged_comments is not None:
+        comments = engaged_comments
+    else:
+        comments, _ = checks.fetch_comments(owner, repo, number)
+    engaged = maintainer_engaged(findings["issue"], comments, me=me)
+    points, why = score_candidate(findings, item.get("updated_at"), engaged, item.get("milestone"))
+    return {
+        "target": f"{owner}/{repo}#{number}",
+        "score": points,
+        "why": why,
+        "verdict": verdict,
+        "reasons": reasons,
+        "findings": findings,
+        "updated_at": item.get("updated_at") or "",
+        "friendly_labels": checks.friendly_labels(findings),
+        "welcoming": checks.welcoming_signals(findings),
+    }
+
+
 def _verify_candidate(
     owner,
     repo,
@@ -345,9 +427,8 @@ def _verify_candidate(
     candidate (matters on a cold cache / --no-cache).
 
     Returns (entry, error): the ranked entry (or None when the candidate
-    was filtered by a real verdict), and the TakenError when verification
-    itself failed (or None). Callers use the error to tell "nothing is
-    available" apart from "the tool is broken".
+    was filtered by a real verdict), and the TakenError/CallBudgetExceeded
+    when verification did not complete (or None).
     """
     try:
         if _uses_graphql(mode):
@@ -355,7 +436,14 @@ def _verify_candidate(
             # The wrapper falls back to REST per candidate when the GraphQL
             # transport fails, and records the fallback in the findings.
             findings = graphql.run_checks_with_fallback(
-                owner, repo, number, me=me, mode=mode, session=session, thresholds=thresholds
+                owner,
+                repo,
+                number,
+                me=me,
+                mode=mode,
+                session=session,
+                thresholds=thresholds,
+                repo_memo=repo_memo,
             )
             engaged_comments = None
         else:
@@ -375,6 +463,8 @@ def _verify_candidate(
                 include_comments=True,
                 repo_memo=repo_memo,
             )
+    except checks.CallBudgetExceeded as exc:
+        return None, exc
     except checks.TakenError as exc:
         return None, exc  # fail-closed per issue; keep scanning the rest
     verdict, reasons = decide(findings)
@@ -388,25 +478,100 @@ def _verify_candidate(
         # the REST path fetched them, and falls back to a fresh fetch when
         # it did not (early TAKEN exit, or the GraphQL path). A truncated
         # page cap here is not a verdict risk.
-        if engaged_comments is not None:
-            comments = engaged_comments
-        else:
-            comments, _ = checks.fetch_comments(owner, repo, number)
+        return (
+            _build_entry(
+                owner, repo, number, item, findings, reasons, verdict, engaged_comments, me
+            ),
+            None,
+        )
+    except checks.CallBudgetExceeded as exc:
+        return None, exc
     except checks.TakenError as exc:
         return None, exc  # one bad comments fetch must not abort the run
-    engaged = maintainer_engaged(findings["issue"], comments, me=me)
-    points, why = score_candidate(findings, item.get("updated_at"), engaged, item.get("milestone"))
-    return {
-        "target": f"{owner}/{repo}#{number}",
-        "score": points,
-        "why": why,
-        "verdict": verdict,
-        "reasons": reasons,
-        "findings": findings,
-        "updated_at": item.get("updated_at") or "",
-        "friendly_labels": checks.friendly_labels(findings),
-        "welcoming": checks.welcoming_signals(findings),
-    }, None
+
+
+def _verify_phase1(
+    owner,
+    repo,
+    number,
+    item,
+    me,
+    mode="rest",
+    thresholds=None,
+    repo_memo=None,
+):
+    """Phase 1 of two-phase verify: cheap decisive checks (issue, timeline, claimants).
+
+    Returns (status, survivor, error):
+    - ("survived", (findings, reasons, engaged_comments), None) if still GO
+    - ("filtered", None, None) if eliminated by TAKEN/CAUTION
+    - ("budget", None, exc) if API call budget cap was reached
+    - ("error", None, exc) if verification failed with TakenError
+    """
+    try:
+        if _uses_graphql(mode):
+            session = _thread_graphql_session() if mode == "persistent" else None
+            findings = graphql.run_checks_with_fallback(
+                owner,
+                repo,
+                number,
+                me=me,
+                mode=mode,
+                session=session,
+                thresholds=thresholds,
+                repo_memo=repo_memo,
+            )
+            engaged_comments = None
+        else:
+            findings, engaged_comments, _ = checks.run_phase1_checks(
+                owner,
+                repo,
+                number,
+                me=me,
+                payload=item,
+                thresholds=thresholds,
+            )
+    except checks.CallBudgetExceeded as exc:
+        return "budget", None, exc
+    except checks.TakenError as exc:
+        return "error", None, exc
+    verdict, reasons = decide(findings)
+    if verdict != GO:
+        return "filtered", None, None
+    return "survived", (findings, reasons, engaged_comments), None
+
+
+def _verify_phase2(
+    owner,
+    repo,
+    number,
+    item,
+    survivor,
+    min_contributors,
+    me,
+    mode="rest",
+    repo_memo=None,
+):
+    """Phase 2 of two-phase verify: repo health, AI policy, engagement scoring."""
+    findings, reasons, engaged_comments = survivor
+    try:
+        if not _uses_graphql(mode):
+            checks.complete_repo_stages(findings, owner, repo, repo_memo=repo_memo)
+            verdict, reasons = decide(findings)
+            if verdict != GO:
+                return "filtered", None, None
+        else:
+            verdict = GO
+        if (findings["repo_health"].get("contributors") or 0) < min_contributors:
+            return "filtered", None, None
+        entry = _build_entry(
+            owner, repo, number, item, findings, reasons, verdict, engaged_comments, me
+        )
+        return "go", entry, None
+    except checks.CallBudgetExceeded as exc:
+        return "budget", None, exc
+    except checks.TakenError as exc:
+        return "error", None, exc
 
 
 class DiscoverResults(list):
@@ -420,12 +585,23 @@ class DiscoverResults(list):
         completions, so it measures the API spend the stop is meant to
         save.
     search_errors: [(label, error)] for label searches that failed during
-    the per-label fallback; empty when the combined search succeeded, so
-    callers can tell "partial results" apart from "everything worked".
+        the per-label fallback; empty when the combined search succeeded, so
+        callers can tell "partial results" apart from "everything worked".
+    api_calls: total non-cached API calls spent during this discover() run.
+    budget_exhausted: True when --budget-calls stopped the run early.
     """
 
     def __init__(
-        self, items=(), *, errors=0, total=0, verified=0, search_errors=(), truncated=False
+        self,
+        items=(),
+        *,
+        errors=0,
+        total=0,
+        verified=0,
+        search_errors=(),
+        truncated=False,
+        api_calls=0,
+        budget_exhausted=False,
     ):
         super().__init__(items)
         self.errors = errors
@@ -433,6 +609,8 @@ class DiscoverResults(list):
         self.verified = verified
         self.search_errors = list(search_errors)
         self.truncated = truncated
+        self.api_calls = api_calls
+        self.budget_exhausted = budget_exhausted
 
 
 def _pool_from_items(items, seen, limit):
@@ -460,47 +638,109 @@ def _pool_from_items(items, seen, limit):
 
 class _CandidatePool(list):
     truncated = False
+    budget_exhausted = False
 
 
-def _collect_candidates(labels, language, updated_after):
-    """Search once with all labels OR'd and fill the verify pool.
+def _search_truncated(
+    observed,
+    pool_size,
+    raw_count,
+    per_page,
+    total,
+    last_items,
+    page,
+    any_incomplete,
+    search_errors,
+    budget_exhausted,
+):
+    if budget_exhausted or search_errors or len(observed) > pool_size or any_incomplete:
+        return True
+    if last_items is None:
+        return False
+    if page == 1:
+        return getattr(last_items, "truncated", len(last_items) >= per_page)
+    if total is not None:
+        return total > raw_count
+    if len(last_items) < per_page:
+        return getattr(last_items, "truncated", False)
+    return getattr(last_items, "truncated", len(last_items) >= per_page)
 
-    A single search/issues call covers every label, so a cold discover run
-    no longer fires a burst of back-to-back search calls into GitHub's
-    secondary rate limit. Results arrive sorted by recency (see
-    checks.search_issues), so the pool fills with the freshest candidates
-    first.
 
-    When the combined search raises (rate limit, transient failure), fall
-    back to one paced search per label so the run degrades to partial
-    results instead of dying with zero candidates (issue #162). When every
-    label fails too, the first error is re-raised: total failure stays an
-    error, never a silent empty success.
+def _fetch_search_page(query, per_page, page):
+    if page == 1:
+        return checks.search_issues_page(query, per_page=per_page)
+    return checks.search_issues_page(query, per_page=per_page, page=page)
 
-    Returns (candidates, searched, search_errors): the pool capped at
-    VERIFY_POOL; a [(labels, count, total)] list so callers can report what
-    was searched (one entry for the combined query, one per label on the
-    fallback path; count is the page length, total the API's total_count);
-    and a [(label, error)] list for labels whose fallback
-    search failed, empty on the normal path.
+
+def _collect_candidates(labels, language, updated_after, pool=None):
+    """Search with all labels OR'd (paging if needed) and fill the verify pool.
+
+    A single search/issues call covers every label per page, so a cold
+    discover run avoids back-to-back per-label bursts into GitHub's
+    secondary rate limit. When `pool` exceeds one search page (100 rows),
+    additional pages are fetched up to GitHub's 1,000-result cap.
+
+    When page 1 of the combined search raises TakenError, falls back to
+    one paced search per label (issue #162). Later-page failures or a hit
+    call budget keep the candidates already gathered as partial results.
     """
     query = build_query(labels, language=language, updated_after=updated_after)
-    pool_size = _verify_pool_size()
+    pool_size = _resolve_pool_size(pool)
+    if pool_size == 0:
+        empty = _CandidatePool()
+        empty.truncated = True
+        return empty, [(", ".join(labels), 0, None)], []
     per_page = _combined_page_size(pool_size)
-    try:
-        items, total = checks.search_issues_page(query, per_page=per_page)
-    except checks.TakenError:
-        return _collect_candidates_per_label(labels, language, updated_after)
-    observed = _pool_from_items(items, set(), pool_size + 1)
+    seen = set()
+    observed = []
+    raw_count = 0
+    total = None
+    any_incomplete = False
+    last_items = None
+    search_errors = []
+    budget_exhausted = False
+    page = 1
+    while len(observed) < pool_size and (page - 1) * per_page < SEARCH_MAX_RESULTS:
+        try:
+            items, page_total = _fetch_search_page(query, per_page, page)
+        except checks.CallBudgetExceeded:
+            budget_exhausted = True
+            break
+        except checks.TakenError as exc:
+            if page == 1:
+                return _collect_candidates_per_label(
+                    labels, language, updated_after, pool=pool_size
+                )
+            search_errors.append((f"{', '.join(labels)} (page {page})", str(exc)))
+            break
+        last_items = items
+        raw_count += len(items)
+        if total is None and page_total is not None:
+            total = page_total
+        any_incomplete = any_incomplete or getattr(items, "incomplete", False)
+        observed.extend(_pool_from_items(items, seen, pool_size + 1 - len(observed)))
+        if len(items) < per_page:
+            break
+        page += 1
     candidates = _CandidatePool(observed[:pool_size])
-    candidates.truncated = (
-        getattr(items, "truncated", len(items) >= per_page) or len(observed) > pool_size
+    candidates.budget_exhausted = budget_exhausted
+    candidates.truncated = _search_truncated(
+        observed,
+        pool_size,
+        raw_count,
+        per_page,
+        total,
+        last_items,
+        page,
+        any_incomplete,
+        search_errors,
+        budget_exhausted,
     )
-    searched = [(", ".join(labels), len(items), total)]
-    return candidates, searched, []
+    searched = [(", ".join(labels), raw_count, total)] if last_items is not None else []
+    return candidates, searched, search_errors
 
 
-def _collect_candidates_per_label(labels, language, updated_after):
+def _collect_candidates_per_label(labels, language, updated_after, pool=None):
     """Fallback: one search per label when the combined query fails.
 
     Keeps the candidates from the labels that succeeded and records which
@@ -508,6 +748,7 @@ def _collect_candidates_per_label(labels, language, updated_after):
     normal path, so the fallback cannot burst into the secondary rate
     limit it is trying to recover from.
     """
+    pool_size = _resolve_pool_size(pool)
     candidates = _CandidatePool()
     searched = []
     search_errors = []
@@ -516,20 +757,24 @@ def _collect_candidates_per_label(labels, language, updated_after):
         query = build_query(label, language=language, updated_after=updated_after)
         try:
             items, total = checks.search_issues_page(query, per_page=SEARCH_PER_PAGE)
+        except checks.CallBudgetExceeded:
+            candidates.budget_exhausted = True
+            candidates.truncated = True
+            break
         except checks.TakenError as exc:
             search_errors.append((label, str(exc)))
             continue
         searched.append((label, len(items), total))
-        remaining = _verify_pool_size() - len(candidates)
+        remaining = pool_size - len(candidates)
         observed = _pool_from_items(items, seen, remaining + 1)
         candidates.truncated |= (
             getattr(items, "truncated", len(items) >= SEARCH_PER_PAGE) or len(observed) > remaining
         )
         candidates.extend(observed[:remaining])
-        if len(candidates) >= _verify_pool_size():
+        if len(candidates) >= pool_size:
             candidates.truncated |= index + 1 < len(labels)
             break
-    if not candidates and search_errors and not searched:
+    if not candidates and search_errors and not searched and not candidates.budget_exhausted:
         # Every label failed: re-raise instead of returning an empty
         # success that looks like "no candidates found".
         raise checks.TakenError(search_errors[0][1])
@@ -602,10 +847,16 @@ class _RollingVerifier:
     submission runs.
     """
 
-    def __init__(self, candidates, options, limit):
+    def __init__(self, candidates, options, limit, call_budget=None):
         self.candidates = candidates
         self.options = options
         self.limit = limit
+        self.stop_after = None if options.stop_after is None else max(0, options.stop_after)
+        self.two_phase = (
+            budget.is_authenticated() if options.two_phase is None else options.two_phase
+        )
+        self.call_budget = call_budget
+        self.budget_exhausted = bool(call_budget and call_budget.exhausted())
         self.workers = max(1, options.jobs)
         # One repo-level memo per run: repo_health and ai_policy are
         # per-repo data, so candidates from the same repo share a single
@@ -621,6 +872,8 @@ class _RollingVerifier:
             for idx, (_, _, _, item) in enumerate(candidates)
         }
         self.in_flight = {}
+        self.in_flight_phase = {}
+        self.phase2_queue = deque()
         self.bandit = None
         self.repo_queues = None
         self.queue = deque(range(len(candidates)))
@@ -634,33 +887,73 @@ class _RollingVerifier:
                 self.repo_queues.setdefault((owner, repo), deque()).append(idx)
             self.queue = None
 
-    def has_work(self):
+    def _has_phase1_work(self):
         if self.bandit is not None:
             return any(self.repo_queues.values())
         return bool(self.queue)
 
-    def submit_next(self, pool):
+    def has_work(self):
+        return bool(self.phase2_queue) or self._has_phase1_work()
+
+    def _next_phase1_queue(self):
         if self.bandit is not None:
             live = [r for r, q in self.repo_queues.items() if q]
             repo = self.bandit.pick(live)
-            queue = self.repo_queues[repo]
-        else:
-            queue = self.queue
+            return self.repo_queues[repo]
+        return self.queue
+
+    def submit_next(self, pool):
+        if self.phase2_queue:
+            idx, survivor = self.phase2_queue.popleft()
+            owner, repo, number, item = self.candidates[idx]
+            try:
+                future = pool.submit(
+                    _verify_phase2,
+                    owner,
+                    repo,
+                    number,
+                    item,
+                    survivor,
+                    self.options.min_contributors,
+                    self.options.me,
+                    self.options.mode,
+                    repo_memo=self.repo_memo,
+                )
+            except Exception:
+                self.phase2_queue.appendleft((idx, survivor))
+                raise
+            self.in_flight[future] = idx
+            self.in_flight_phase[future] = 2
+            return
+        queue = self._next_phase1_queue()
         idx = queue.popleft()
         owner, repo, number, item = self.candidates[idx]
         try:
-            future = pool.submit(
-                _verify_candidate,
-                owner,
-                repo,
-                number,
-                item,
-                self.options.min_contributors,
-                self.options.me,
-                self.options.mode,
-                thresholds=self.options.thresholds,
-                repo_memo=self.repo_memo,
-            )
+            if self.two_phase:
+                future = pool.submit(
+                    _verify_phase1,
+                    owner,
+                    repo,
+                    number,
+                    item,
+                    self.options.me,
+                    self.options.mode,
+                    thresholds=self.options.thresholds,
+                    repo_memo=self.repo_memo,
+                )
+            else:
+                future = pool.submit(
+                    _verify_candidate,
+                    owner,
+                    repo,
+                    number,
+                    item,
+                    self.options.min_contributors,
+                    self.options.me,
+                    self.options.mode,
+                    thresholds=self.options.thresholds,
+                    repo_memo=self.repo_memo,
+                )
         except Exception:
             # pool.submit can raise (e.g. RuntimeError from a closed
             # executor during interpreter shutdown). The index is already
@@ -669,35 +962,93 @@ class _RollingVerifier:
             queue.appendleft(idx)
             raise
         self.in_flight[future] = idx
+        self.in_flight_phase[future] = 1
         self.verified += 1
 
     def ranking_decided(self):
         remaining_ceiling = max(self.ceilings.values(), default=-1)
         return sum(1 for s in self.banked_scores if s > remaining_ceiling) >= self.limit
 
+    def _rank_stopped(self):
+        if self.stop_after is not None and len(self.ranked) >= self.stop_after:
+            return True
+        return self.ranking_decided()
+
     def _prime(self, pool):
         while self.has_work() and len(self.in_flight) < self.workers:
+            if self.call_budget is not None and self.call_budget.exhausted():
+                self.budget_exhausted = True
+                break
             self.submit_next(pool)
 
-    def _consume(self, future, done):
-        idx = self.in_flight.pop(future)
+    def _finish_candidate(self, idx, done):
         del self.ceilings[idx]
-        entry, error = future.result()
         done += 1
         if self.options.on_progress is not None:
             self.options.on_progress(done, len(self.candidates))
-        if self.bandit is not None and error is None:
+        return done
+
+    def _record_bandit(self, idx, success):
+        if self.bandit is not None:
+            owner, repo, _, _ = self.candidates[idx]
+            self.bandit.update((owner, repo), success)
+
+    def _consume_single(self, idx, result, done):
+        entry, error = result
+        done = self._finish_candidate(idx, done)
+        if isinstance(error, checks.CallBudgetExceeded):
+            self.budget_exhausted = True
+            return done
+        if error is None:
             # A clean verification is one Bernoulli trial for the repo:
             # GO banked or not. A transport error says nothing about the
             # repo's yield, so it is skipped.
-            owner, repo, _, _ = self.candidates[idx]
-            self.bandit.update((owner, repo), entry is not None)
+            self._record_bandit(idx, entry is not None)
         if error is not None:
             self.errors += 1
         elif entry is not None:
             self.ranked.append(entry)
             self.banked_scores.append(entry["score"])
         return done
+
+    def _consume_phase1(self, idx, result, done):
+        status, payload, _error = result
+        if status == "survived":
+            self.phase2_queue.append((idx, payload))
+            return done
+        done = self._finish_candidate(idx, done)
+        if status == "budget":
+            self.budget_exhausted = True
+        elif status == "error":
+            self.errors += 1
+        else:
+            self._record_bandit(idx, False)
+        return done
+
+    def _consume_phase2(self, idx, result, done):
+        status, entry, _error = result
+        done = self._finish_candidate(idx, done)
+        if status == "budget":
+            self.budget_exhausted = True
+        elif status == "error":
+            self.errors += 1
+        elif status == "go":
+            self._record_bandit(idx, True)
+            self.ranked.append(entry)
+            self.banked_scores.append(entry["score"])
+        else:
+            self._record_bandit(idx, False)
+        return done
+
+    def _consume(self, future, done):
+        idx = self.in_flight.pop(future)
+        phase = self.in_flight_phase.pop(future, 1)
+        result = future.result()
+        if not self.two_phase:
+            return self._consume_single(idx, result, done)
+        if phase == 1:
+            return self._consume_phase1(idx, result, done)
+        return self._consume_phase2(idx, result, done)
 
     def run(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as pool:
@@ -710,19 +1061,62 @@ class _RollingVerifier:
                 )
                 for future in finished:
                     done = self._consume(future, done)
-                    if self.ranking_decided():
+                    if self._rank_stopped():
                         self.stopped_early = bool(self.in_flight) or self.has_work()
-                        # The top-`limit` ranking is decided: no remaining
-                        # candidate can displace the banked top-`limit`, so
-                        # the rest of the queue is never submitted. In-flight
+                        # The ranking is decided or --stop-after reached: no
+                        # remaining candidate needs to be submitted. In-flight
                         # futures finish during executor shutdown; their
-                        # results are discarded (a bounded overrun of at most
-                        # `workers - 1` extra verifications).
+                        # results are discarded.
                         stopped = True
                         break
-                if not stopped:
+                if not stopped and not self.budget_exhausted:
                     self._prime(pool)
+            if self.budget_exhausted and (self.in_flight or self.has_work()):
+                self.stopped_early = True
         return self.ranked, self.errors, self.verified
+
+
+def _skip_verification(
+    candidates,
+    total,
+    search_limited,
+    search_errors,
+    api_calls,
+    budget_exhausted,
+):
+    return DiscoverResults(
+        [],
+        errors=0,
+        total=total,
+        verified=0,
+        search_errors=search_errors,
+        truncated=search_limited or total > 0 or budget_exhausted,
+        api_calls=api_calls,
+        budget_exhausted=budget_exhausted,
+    )
+
+
+def _warn_pool_cap(options):
+    tier_pool = _verify_pool_size()
+    if (
+        options.on_budget_warning is not None
+        and options.pool is not None
+        and not budget.is_authenticated()
+        and options.pool > tier_pool
+    ):
+        options.on_budget_warning(
+            f"pool size {options.pool} capped at {tier_pool} on anonymous tier; "
+            "run `gh auth login` to widen"
+        )
+
+
+def _resolve_discover_me(options, candidates, call_budget):
+    if options.me is None or not candidates:
+        return options, False
+    try:
+        return dataclasses.replace(options, me=checks.resolve_me_id(options.me)), False
+    except checks.CallBudgetExceeded:
+        return options, True
 
 
 def discover(options=None):
@@ -732,24 +1126,15 @@ def discover(options=None):
     sprawling keyword list; None means all defaults. Candidates are
     verified concurrently (options.jobs threads). Returns a
     DiscoverResults (a list of dicts sorted by score (desc), then recency
-    (desc)) with .errors / .total stats, so callers can tell "no GO
-    candidates" apart from "verification kept failing", plus
-    .search_errors [(label, error)] when the search phase fell back to
-    per-label queries and some of them failed: target, score, why, verdict,
-    reasons, findings, updated_at, friendly_labels (first-time-contributor
-    labels on the issue), welcoming (repo-level signs contributions are
-    welcome).
+    (desc)) with .errors / .total / .api_calls / .budget_exhausted stats,
+    plus .search_errors [(label, error)] when the search phase fell back
+    to per-label queries and some of them failed.
 
     Verification stops early (issue #214) once the top-`limit` ranking is
-    provably decided: when `limit` banked GO candidates all score strictly
-    above the highest score any not-yet-banked candidate can still reach
-    (from its known updated_at), the remaining pool cannot change the
-    output. Submission is rolling and bounded: at most `jobs` candidates
-    are ever in flight, and the stop proof is evaluated after every
-    completion before replacement work is submitted, so no candidate is
-    submitted once the ranking is decided. .verified reports how many
-    candidates were actually submitted, so callers can distinguish a pool
-    of 80 verified in full from one cut short at 23.
+    provably decided, when `--stop-after` GO candidates are banked, or
+    when `--budget-calls` is reached. On the authenticated tier, two-phase
+    verification runs cheap decisive checks first and repo-level checks
+    only on survivors.
     """
     if options is None:
         options = DiscoverOptions()
@@ -757,44 +1142,58 @@ def discover(options=None):
     # letting ranked[:limit] silently drop the top candidates. This also
     # covers the MCP discover_candidates path, which bypasses argparse.
     limit = max(0, options.limit)
+    stop_after = None if options.stop_after is None else max(0, options.stop_after)
     if options.allocation not in ("bandit", "recency"):
         raise ValueError(
             f"unknown allocation: {options.allocation!r} (expected 'bandit' or 'recency')"
         )
+    labels = _resolve_labels(options)
+    _warn_pool_cap(options)
     updated_after = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
-    labels = [options.label] if options.label else SEARCH_LABELS
-    candidates, searched, search_errors = _collect_candidates(
-        labels, options.language, updated_after
-    )
-    if options.on_searched is not None:
-        options.on_searched(searched)
 
-    total = len(candidates)
-    # Counts describe the observed pool; its metadata records omitted or
-    # unqueried candidates rather than assuming a full pool must be partial.
-    search_limited = getattr(candidates, "truncated", False) or bool(search_errors)
-    if options.on_progress is not None:
-        options.on_progress(0, total)
-    if limit == 0:
-        # Nothing can make the cut; skip verification entirely.
-        return DiscoverResults(
-            [],
-            errors=0,
-            total=total,
-            verified=0,
-            search_errors=search_errors,
-            truncated=search_limited or total > 0,
+    with checks.call_budget_scope(options.budget_calls) as call_budget:
+        if options.pool is None:
+            candidates, searched, search_errors = _collect_candidates(
+                labels, options.language, updated_after
+            )
+        else:
+            candidates, searched, search_errors = _collect_candidates(
+                labels, options.language, updated_after, pool=options.pool
+            )
+        if options.on_searched is not None and searched:
+            options.on_searched(searched)
+
+        total = len(candidates)
+        budget_exhausted = getattr(candidates, "budget_exhausted", False)
+        search_limited = (
+            getattr(candidates, "truncated", False) or bool(search_errors) or budget_exhausted
         )
-    if options.on_budget_warning is not None and candidates:
-        for message in budget_warnings(checks.rate_limit_snapshot(), candidates, options.mode):
-            options.on_budget_warning(message)
-    resolved_options = (
-        dataclasses.replace(options, me=checks.resolve_me_id(options.me))
-        if options.me is not None and candidates
-        else options
-    )
-    verifier = _RollingVerifier(candidates, resolved_options, limit)
-    ranked, errors, verified = verifier.run()
+        if options.on_progress is not None:
+            options.on_progress(0, total)
+        if limit == 0 or stop_after == 0:
+            return _skip_verification(
+                candidates, total, search_limited, search_errors, call_budget.used, budget_exhausted
+            )
+        if budget_exhausted and not candidates:
+            return _skip_verification(
+                candidates, total, search_limited, search_errors, call_budget.used, True
+            )
+        if options.on_budget_warning is not None and candidates and not call_budget.exhausted():
+            snapshot = checks.rate_limit_snapshot()
+            for message in budget_warnings(
+                snapshot, candidates, options.mode, budget_calls=options.budget_calls
+            ):
+                options.on_budget_warning(message)
+        resolved_options, me_budget_hit = _resolve_discover_me(options, candidates, call_budget)
+        if me_budget_hit:
+            return _skip_verification(
+                candidates, total, search_limited, search_errors, call_budget.used, True
+            )
+        verifier = _RollingVerifier(candidates, resolved_options, limit, call_budget=call_budget)
+        ranked, errors, verified = verifier.run()
+        budget_exhausted = budget_exhausted or verifier.budget_exhausted
+        api_calls = call_budget.used
+
     # Score desc, then recency desc: the freshest candidate wins ties.
     # (A single sort; the old double-sort accidentally left equal scores
     # oldest-first because the second stable sort preserved the first.)
@@ -811,5 +1210,8 @@ def discover(options=None):
             or verified < total
             or len(ranked) > limit
             or errors > 0
+            or budget_exhausted
         ),
+        api_calls=api_calls,
+        budget_exhausted=budget_exhausted,
     )

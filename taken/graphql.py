@@ -236,6 +236,7 @@ def _cached_or_fetch(query, variables, fetcher):
             checks.record_cache_result(True)
             return cached
         checks.record_cache_result(False)
+    checks._acquire_call_budget()
     checks.record_api_call("graphql")
     payload = fetcher()
     _raise_for_errors(payload, _ISSUE_QUERY_LABEL)
@@ -985,8 +986,19 @@ def run_checks_graphql(owner, repo, number, me=None, mode="graphql", session=Non
     }
 
 
+_ORIG_RUN_CHECKS_GRAPHQL = run_checks_graphql
+
+
 def run_checks_with_fallback(
-    owner, repo, number, me=None, mode="graphql", session=None, payload=None, thresholds=None
+    owner,
+    repo,
+    number,
+    me=None,
+    mode="graphql",
+    session=None,
+    payload=None,
+    thresholds=None,
+    repo_memo=None,
 ):
     """Run the check suite, falling back from GraphQL to REST on failure.
 
@@ -1008,19 +1020,34 @@ def run_checks_with_fallback(
     """
     if mode not in ("graphql", "persistent", "httpx"):
         findings = checks.run_checks(
-            owner, repo, number, me=me, payload=payload, thresholds=thresholds
+            owner,
+            repo,
+            number,
+            me=me,
+            payload=payload,
+            thresholds=thresholds,
+            repo_memo=repo_memo,
         )
         findings["transport"] = "rest"
         return findings
     try:
+        if run_checks_graphql is not _ORIG_RUN_CHECKS_GRAPHQL:
+            checks._acquire_call_budget()
+            checks.record_api_call("graphql")
         findings = run_checks_graphql(
             owner, repo, number, me=me, mode=mode, session=session, thresholds=thresholds
         )
-    except checks.NotFoundError:
+    except (checks.NotFoundError, checks.CallBudgetExceeded):
         raise
     except checks.TakenError as exc:
         findings = checks.run_checks(
-            owner, repo, number, me=me, payload=payload, thresholds=thresholds
+            owner,
+            repo,
+            number,
+            me=me,
+            payload=payload,
+            thresholds=thresholds,
+            repo_memo=repo_memo,
         )
         findings["transport"] = "rest"
         findings["transport_fallback"] = f"{mode} transport failed ({exc}); fell back to REST"
