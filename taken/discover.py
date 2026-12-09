@@ -607,17 +607,17 @@ def _verify_phase1(
     try:
         if _uses_graphql(mode):
             session = _thread_graphql_session() if mode == "persistent" else None
-            findings = graphql.run_checks_with_fallback(
+            findings, engaged_comments = graphql.run_phase1_checks_with_fallback(
                 owner,
                 repo,
                 number,
                 me=me,
                 mode=mode,
                 session=session,
+                payload=item,
                 thresholds=thresholds,
                 repo_memo=repo_memo,
             )
-            engaged_comments = None
         else:
             findings, engaged_comments, _ = checks.run_phase1_checks(
                 owner,
@@ -651,13 +651,25 @@ def _verify_phase2(
     """Phase 2 of two-phase verify: repo health, AI policy, engagement scoring."""
     findings, reasons, engaged_comments = survivor
     try:
-        if not _uses_graphql(mode):
-            checks.complete_repo_stages(findings, owner, repo, repo_memo=repo_memo)
-            verdict, reasons = decide(findings)
-            if verdict != GO:
-                return "filtered", None, None
-        else:
-            verdict = GO
+        pending_repo_stages = bool(
+            {"ai_policy", "repo_health"} & set(findings.get("stages_skipped") or ())
+        )
+        if pending_repo_stages:
+            if _uses_graphql(mode) and findings.get("transport") != "rest":
+                session = _thread_graphql_session() if mode == "persistent" else None
+                graphql.complete_repo_stages_with_fallback(
+                    findings,
+                    owner,
+                    repo,
+                    mode=mode,
+                    session=session,
+                    repo_memo=repo_memo,
+                )
+            else:
+                checks.complete_repo_stages(findings, owner, repo, repo_memo=repo_memo)
+        verdict, reasons = decide(findings)
+        if verdict != GO:
+            return "filtered", None, None
         if (findings["repo_health"].get("contributors") or 0) < min_contributors:
             return "filtered", None, None
         entry = _build_entry(
@@ -907,7 +919,7 @@ def _search_topic_repos(topic, language, labels):
     """
     query = build_repo_query(topic, language=language, labels=labels)
     sort = topic_repo_sort(labels)
-    data = checks.gh_api(
+    data = checks._call_gh_api(
         "search/repositories",
         {"q": query, "per_page": str(TOPIC_REPO_LIMIT), "sort": sort, "order": "desc"},
     )
@@ -1064,7 +1076,7 @@ class _RollingVerifier:
             budget.is_authenticated() if options.two_phase is None else options.two_phase
         )
         self.call_budget = call_budget
-        self.budget_exhausted = bool(call_budget and call_budget.exhausted())
+        self.budget_exhausted = False
         self.workers = max(1, options.jobs)
         # One repo-level memo per run: repo_health and ai_policy are
         # per-repo data, so candidates from the same repo share a single
@@ -1115,7 +1127,8 @@ class _RollingVerifier:
             idx, survivor = self.phase2_queue.popleft()
             owner, repo, number, item = self.candidates[idx]
             try:
-                future = pool.submit(
+                future = checks.submit_with_context(
+                    pool,
                     _verify_phase2,
                     owner,
                     repo,
@@ -1138,7 +1151,8 @@ class _RollingVerifier:
         owner, repo, number, item = self.candidates[idx]
         try:
             if self.two_phase:
-                future = pool.submit(
+                future = checks.submit_with_context(
+                    pool,
                     _verify_phase1,
                     owner,
                     repo,
@@ -1150,7 +1164,8 @@ class _RollingVerifier:
                     repo_memo=self.repo_memo,
                 )
             else:
-                future = pool.submit(
+                future = checks.submit_with_context(
+                    pool,
                     _verify_candidate,
                     owner,
                     repo,
@@ -1183,10 +1198,9 @@ class _RollingVerifier:
         return self.ranking_decided()
 
     def _prime(self, pool):
+        # Keep submitting even when budget is exhausted: cached or payload-decided
+        # candidates acquire zero slots, and an HTTP 304 refund can free one.
         while self.has_work() and len(self.in_flight) < self.workers:
-            if self.call_budget is not None and self.call_budget.exhausted():
-                self.budget_exhausted = True
-                break
             self.submit_next(pool)
 
     def _finish_candidate(self, idx, done):
@@ -1206,6 +1220,7 @@ class _RollingVerifier:
         done = self._finish_candidate(idx, done)
         if isinstance(error, checks.CallBudgetExceeded):
             self.budget_exhausted = True
+            self.verified = max(0, self.verified - 1)
             return done
         if error is None:
             # A clean verification is one Bernoulli trial for the repo:
@@ -1227,6 +1242,7 @@ class _RollingVerifier:
         done = self._finish_candidate(idx, done)
         if status == "budget":
             self.budget_exhausted = True
+            self.verified = max(0, self.verified - 1)
         elif status == "error":
             self.errors += 1
         else:
@@ -1238,6 +1254,7 @@ class _RollingVerifier:
         done = self._finish_candidate(idx, done)
         if status == "budget":
             self.budget_exhausted = True
+            self.verified = max(0, self.verified - 1)
         elif status == "error":
             self.errors += 1
         elif status == "go":
@@ -1277,7 +1294,7 @@ class _RollingVerifier:
                         # results are discarded.
                         stopped = True
                         break
-                if not stopped and not self.budget_exhausted:
+                if not stopped:
                     self._prime(pool)
             if self.budget_exhausted and (self.in_flight or self.has_work()):
                 self.stopped_early = True
@@ -1307,15 +1324,16 @@ def _skip_verification(
 
 def _warn_pool_cap(options):
     tier_pool = _verify_pool_size()
-    if (
-        options.on_budget_warning is not None
-        and options.pool is not None
-        and not budget.is_authenticated()
-        and options.pool > tier_pool
-    ):
+    if options.on_budget_warning is None or options.pool is None:
+        return
+    if not budget.is_authenticated() and options.pool > tier_pool:
         options.on_budget_warning(
             f"pool size {options.pool} capped at {tier_pool} on anonymous tier; "
             "run `gh auth login` to widen"
+        )
+    elif budget.is_authenticated() and options.pool > SEARCH_MAX_RESULTS:
+        options.on_budget_warning(
+            f"pool size {options.pool} capped at {SEARCH_MAX_RESULTS} (GitHub search API limit)"
         )
 
 

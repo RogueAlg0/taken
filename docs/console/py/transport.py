@@ -358,6 +358,20 @@ def _single_get(endpoint, params, bearer, timeout, etag=None):
     return resp.status_code, resp.text, dict(resp.headers)
 
 
+_request_hook = None
+
+
+def set_request_hook(hook):
+    """Register a callable(endpoint) invoked immediately before each HTTP send."""
+    global _request_hook
+    _request_hook = hook
+
+
+def _before_http_request(endpoint):
+    if _request_hook is not None:
+        _request_hook(endpoint)
+
+
 def api_get(endpoint, params=None, timeout=DEFAULT_TIMEOUT, etag=None):
     """GET one GitHub API path; return (status_code, body_text, headers).
 
@@ -377,6 +391,7 @@ def api_get(endpoint, params=None, timeout=DEFAULT_TIMEOUT, etag=None):
     bearer = _resolve_bearer()
     if bearer is None:
         raise TransportAuthError("no credential available for the httpx transport")
+    _before_http_request(endpoint)
     status, body, headers = _single_get(endpoint, params, bearer, timeout, etag=etag)
     if status == 401 and _surrogate is not None:
         # The surrogate may have expired: refresh once, retry once.
@@ -384,8 +399,12 @@ def api_get(endpoint, params=None, timeout=DEFAULT_TIMEOUT, etag=None):
         bearer = _resolve_bearer()
         if bearer is None:
             raise TransportAuthError("credential refresh failed for the httpx transport")
+        _before_http_request(endpoint)
         status, body, headers = _single_get(endpoint, params, bearer, timeout, etag=etag)
     return status, body, headers
+
+
+_ORIG_API_GET = api_get
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +514,7 @@ def api_graphql(query, variables=None, timeout=DEFAULT_TIMEOUT):
     bearer = _resolve_bearer()
     if bearer is None:
         raise TransportAuthError("no credential available for the httpx transport")
+    _before_http_request("graphql")
     status, text = _single_graphql_post(query, variables, bearer, timeout)
     if status == 401 and _surrogate is not None:
         # The surrogate may have expired: refresh once, retry once.
@@ -502,6 +522,7 @@ def api_graphql(query, variables=None, timeout=DEFAULT_TIMEOUT):
         bearer = _resolve_bearer()
         if bearer is None:
             raise TransportAuthError("credential refresh failed for the httpx transport")
+        _before_http_request("graphql")
         status, text = _single_graphql_post(query, variables, bearer, timeout)
     if status == 429:
         raise TransportRateLimited(None)
@@ -520,3 +541,6 @@ def api_graphql(query, variables=None, timeout=DEFAULT_TIMEOUT):
     if isinstance(rate_block, dict):
         _note_graphql_rate_limit(rate_block)
     return status, payload
+
+
+_ORIG_API_GRAPHQL = api_graphql
