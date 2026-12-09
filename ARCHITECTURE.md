@@ -95,16 +95,24 @@ These are load-bearing. Do not break them without discussion.
 
 ## Data flow: --discover
 
-1. `build_query` makes one search across beginner-label variants.
-2. `_collect_candidates` pages the search results.
+1. `build_query` makes one search across beginner-label variants (`--labels`
+   customizes the comma-separated list).
+2. `_collect_candidates` pages the search results up to the tier's pool
+   size (40 anonymous, 80 logged in, or `--pool N` up to 1,000 for
+   logged-in users, warning when capped).
 3. When the caller passes `on_budget_warning` (the CLI does), one
    `rate_limit` snapshot is checked against `budget_warnings`' rough cost
    estimate for the pool. A short budget is a warning, never a stop.
-4. `_verify_candidate` runs the full single-issue pipeline per candidate in
-   worker threads (this is the expensive part by design: ~4-6 API calls
-   each, paced for the search rate limit).
+4. Anonymous runs verify via `_verify_candidate`; logged-in runs use
+   two-phase verification (`_verify_phase1` runs issue, timeline, and
+   claimant checks via `PHASE1_ISSUE_QUERY` or REST, then `_verify_phase2`
+   runs repo health via `REPO_STAGES_QUERY` or REST, decides the verdict,
+   and scores survivors) in worker threads preserving the run's
+   `contextvars` `CallBudget` scope, stopping on `--stop-after`, `#214`
+   ranking certainty, or `--budget-calls`.
 5. `score_candidate` ranks by maintainer engagement signals; results print
-   ranked.
+   ranked, with verified count, API calls spent (matching per-run request
+   accounting including `rate_limit`), and GO count on stderr.
 
 ## Testing
 

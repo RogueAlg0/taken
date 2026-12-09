@@ -9,6 +9,8 @@ egress proxy swaps for the real credential.
 
 import base64
 import concurrent.futures
+import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -23,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from taken import budget, transport
-from taken.verdict import FIRST_TIME_LABELS, TAKEN, age_phrase, decide
+from taken.verdict import FIRST_TIME_LABELS, GO, TAKEN, age_phrase, decide
 
 API_TIMEOUT = 60
 HEALTH_WINDOW_DAYS = 30
@@ -156,6 +158,17 @@ def record_api_call(endpoint: str) -> None:
         calls[endpoint] = calls.get(endpoint, 0) + 1
 
 
+def _unrecord_api_call(endpoint: str) -> None:
+    """Undo one API call count when an attempt failed before consuming quota."""
+    with _API_STATS_LOCK:
+        calls = _API_STATS["calls"]
+        count = calls.get(endpoint, 0)
+        if count <= 1:
+            calls.pop(endpoint, None)
+        else:
+            calls[endpoint] = count - 1
+
+
 def record_cache_result(hit: bool) -> None:
     """Count one cache lookup as a hit or a miss."""
     with _API_STATS_LOCK:
@@ -262,6 +275,7 @@ def rate_limit_snapshot() -> dict[str, Any] | None:
     totals stay honest. Never raises: returns None when unavailable.
     """
     try:
+        _acquire_call_budget()
         start = time.perf_counter()
         record_api_call("rate_limit")
         proc = subprocess.run(
@@ -434,6 +448,79 @@ class RateLimitError(TakenError):
     """GitHub API rate limit hit after retries: wait for the reset."""
 
 
+class CallBudgetExceeded(Exception):
+    """Raised when a run's API call budget cap is reached."""
+
+
+class CallBudget:
+    """Thread-safe API call counter and optional hard cap for a run."""
+
+    def __init__(self, limit: int | None = None) -> None:
+        self.limit = limit
+        self.used = 0
+        self._lock = threading.Lock()
+
+    def exhausted(self) -> bool:
+        """True when no uncached call slots remain."""
+        with self._lock:
+            return self.limit is not None and self.used >= self.limit
+
+    def acquire(self) -> None:
+        """Consume one API call slot or raise CallBudgetExceeded at the cap."""
+        with self._lock:
+            if self.limit is not None and self.used >= self.limit:
+                raise CallBudgetExceeded(f"API call budget cap ({self.limit}) reached")
+            self.used += 1
+
+    def refund(self) -> None:
+        """Refund one slot when an attempt did not consume budget (e.g. HTTP 304)."""
+        with self._lock:
+            if self.used > 0:
+                self.used -= 1
+
+
+_CALL_BUDGET_VAR: contextvars.ContextVar[CallBudget | None] = contextvars.ContextVar(
+    "taken_call_budget", default=None
+)
+
+
+@contextlib.contextmanager
+def call_budget_scope(limit: int | None = None):
+    """Bind a per-run CallBudget via ContextVar for concurrent run isolation."""
+    budget_obj = CallBudget(limit=limit)
+    token = _CALL_BUDGET_VAR.set(budget_obj)
+    try:
+        yield budget_obj
+    finally:
+        _CALL_BUDGET_VAR.reset(token)
+
+
+def submit_with_context(pool, fn, *args, **kwargs):
+    """Submit work to a ThreadPoolExecutor preserving the caller's ContextVars."""
+    ctx = contextvars.copy_context()
+    return pool.submit(ctx.run, fn, *args, **kwargs)
+
+
+def _acquire_call_budget() -> None:
+    budget_obj = _CALL_BUDGET_VAR.get()
+    if budget_obj is not None:
+        budget_obj.acquire()
+
+
+def _refund_call_budget() -> None:
+    budget_obj = _CALL_BUDGET_VAR.get()
+    if budget_obj is not None:
+        budget_obj.refund()
+
+
+def _on_transport_request(endpoint: str) -> None:
+    _acquire_call_budget()
+    record_api_call(endpoint)
+
+
+transport.set_request_hook(_on_transport_request)
+
+
 # Retry policy for the `gh` subprocess. Transient 5xx failures and rate-limit
 # responses both get a bounded number of retries with backoff and jitter; the
 # jitter keeps parallel discover workers from retrying in lockstep and
@@ -507,9 +594,10 @@ def _require_dict(value, endpoint):
 class SearchResults(list):
     """Search rows retaining GitHub's partial-result signal."""
 
-    def __init__(self, items=(), *, truncated=False):
+    def __init__(self, items=(), *, truncated=False, incomplete=False):
         super().__init__(items)
         self.truncated = truncated
+        self.incomplete = incomplete
 
 
 def search_issues(query, per_page=50):
@@ -522,18 +610,18 @@ def search_issues(query, per_page=50):
     return items
 
 
-def search_issues_page(query, per_page=50):
+def search_issues_page(query, per_page=50, page=1):
     """Search issues and return (items, total_count).
 
     items is the one page the API returned (at most per_page); total_count
     is the number of matches the API reports, which can be far larger.
     total_count is None when the response has no integer there.
     """
+    params = {"q": query, "per_page": str(per_page), "sort": "updated", "order": "desc"}
+    if page > 1:
+        params["page"] = str(page)
     data = _require_dict(
-        gh_api(
-            "search/issues",
-            {"q": query, "per_page": str(per_page), "sort": "updated", "order": "desc"},
-        ),
+        _call_gh_api("search/issues", params),
         "search/issues",
     )
     items = data.get("items")
@@ -542,9 +630,12 @@ def search_issues_page(query, per_page=50):
     total = data.get("total_count")
     if not isinstance(total, int) or isinstance(total, bool):
         total = None
-    limited = bool(data.get("incomplete_results")) or (total is not None and total > len(items))
+    incomplete = bool(data.get("incomplete_results"))
+    limited = incomplete or (total is not None and total > len(items))
     return SearchResults(
-        items, truncated=limited or (total is None and len(items) >= per_page)
+        items,
+        truncated=limited or (total is None and len(items) >= per_page),
+        incomplete=incomplete,
     ), total
 
 
@@ -676,7 +767,7 @@ def resolve_me_id(me):
     endpoint = f"users/{login}"
     _require_safe_endpoint(endpoint)
     try:
-        data = _require_dict(gh_api(endpoint), endpoint)
+        data = _require_dict(_call_gh_api(endpoint), endpoint)
     except NotFoundError:
         return None
     return _user_id(data)
@@ -1101,6 +1192,7 @@ def _gh_api_attempt(cmd, endpoint):
     Raises TakenError when `gh` is missing or the call times out.
     """
     try:
+        _acquire_call_budget()
         record_api_call(endpoint)
         rest_start = time.perf_counter()
         # S6350 (command argument injection) is a false positive here:
@@ -1256,6 +1348,19 @@ def gh_api(endpoint, params=None):
     return data
 
 
+_ORIG_GH_API = gh_api
+_UNSET_PARAMS = object()
+
+
+def _call_gh_api(endpoint, params=_UNSET_PARAMS):
+    """Invoke gh_api, enforcing budget/stats even when gh_api is monkeypatched."""
+    if gh_api is _ORIG_GH_API:
+        return gh_api(endpoint) if params is _UNSET_PARAMS else gh_api(endpoint, params)
+    _acquire_call_budget()
+    record_api_call(endpoint)
+    return gh_api(endpoint) if params is _UNSET_PARAMS else gh_api(endpoint, params)
+
+
 def _rest_get(endpoint, params, paced, etag=None):
     """Dispatch one REST GET to the selected transport.
 
@@ -1336,8 +1441,11 @@ def _httpx_single_attempt(endpoint, params, etag):
     Transport errors are mapped onto the taken error types here so the
     retry loop in _gh_api_run_httpx_impl stays readable (S3776).
     """
-    try:
+    custom_api_get = transport.api_get is not getattr(transport, "_ORIG_API_GET", None)
+    if custom_api_get:
+        _acquire_call_budget()
         record_api_call(endpoint)
+    try:
         rest_start = time.perf_counter()
         if etag is None:
             status, body, headers = transport.api_get(endpoint, params, API_TIMEOUT)
@@ -1345,6 +1453,9 @@ def _httpx_single_attempt(endpoint, params, etag):
             status, body, headers = transport.api_get(endpoint, params, API_TIMEOUT, etag=etag)
         record_phase("rest", time.perf_counter() - rest_start)
     except transport.TransportAuthError:
+        if custom_api_get:
+            _refund_call_budget()
+            _unrecord_api_call(endpoint)
         raise
     except transport.TransportTimeout:
         raise TakenError(f"`gh api {endpoint}` timed out after {API_TIMEOUT}s") from None
@@ -1384,8 +1495,8 @@ def _gh_api_run_httpx_impl(endpoint, params, paced, etag=None):
             # Conditional revalidation hit: the cached body is still
             # current. Undo the call count for this attempt: a 304 is a
             # real HTTP request but consumes no rate-limit budget.
-            with _API_STATS_LOCK:
-                _API_STATS["calls"][endpoint] -= 1
+            _refund_call_budget()
+            _unrecord_api_call(endpoint)
             raise _NotModified(endpoint)
         if status == 200:
             break
@@ -1498,7 +1609,7 @@ def _paged_list(endpoint, params=None):
     truncated = False
     for page in range(1, max_pages + 1):
         batch = _require_list(
-            gh_api(endpoint, {**(params or {}), "per_page": "100", "page": str(page)}),
+            _call_gh_api(endpoint, {**(params or {}), "per_page": "100", "page": str(page)}),
             endpoint,
         )
         items.extend(batch)
@@ -1602,7 +1713,7 @@ def check_issue(owner, repo, number, payload=None):
         if facts is not None:
             return facts
     endpoint = f"repos/{owner}/{repo}/issues/{number}"
-    data = _require_dict(gh_api(endpoint), endpoint)
+    data = _require_dict(_call_gh_api(endpoint), endpoint)
     if "pull_request" in data:
         raise TakenError(f"{owner}/{repo}#{number} is a pull request, not an issue")
     return _issue_facts(number, data)
@@ -1632,7 +1743,7 @@ def _timeline_event_pr(event, seen):
 def _timeline_pr_info(pr_owner, pr_repo, pr_number):
     """Fetch a linked PR and build its info dict."""
     endpoint = f"repos/{pr_owner}/{pr_repo}/pulls/{pr_number}"
-    pr = _require_dict(gh_api(endpoint), endpoint)
+    pr = _require_dict(_call_gh_api(endpoint), endpoint)
     updated_at = pr.get("updated_at")
     user = pr.get("user") or {}
     pr_info = {
@@ -1683,7 +1794,7 @@ def _iter_timeline_pr_infos(parsed_prs):
     workers = min(len(parsed_prs), budget.current().batch_workers)
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_timeline_pr_info, *p) for p in parsed_prs]
+            futures = [submit_with_context(pool, _timeline_pr_info, *p) for p in parsed_prs]
             for future in futures:
                 yield future.result()
     else:
@@ -1719,7 +1830,7 @@ def check_timeline(owner, repo, number, pr_idle_days=None):
     truncated = False
     for page in range(1, max_pages + 1):
         batch = _require_list(
-            gh_api(endpoint, {"per_page": "100", "page": str(page)}),
+            _call_gh_api(endpoint, {"per_page": "100", "page": str(page)}),
             endpoint,
         )
         parsed_prs = _parse_timeline_prs(batch, seen)
@@ -1917,7 +2028,7 @@ def check_ai_policy(owner, repo):
     for path in CONTRIBUTING_PATHS:
         endpoint = f"repos/{owner}/{repo}/contents/{path}"
         try:
-            data = gh_api(endpoint)
+            data = _call_gh_api(endpoint)
         except NotFoundError:
             continue
         # A path that exists but is unreadable is a real failure, not "no policy".
@@ -1974,7 +2085,7 @@ def list_open_issues(owner, repo, limit=20, label=None):
     page = 1
     while len(found) < limit:
         params["page"] = str(page)
-        items = _require_list(gh_api(endpoint, params), endpoint)
+        items = _require_list(_call_gh_api(endpoint, params), endpoint)
         if not items:
             break
         issues = [item for item in items if "pull_request" not in item]
@@ -2028,7 +2139,7 @@ def count_recent_contributors(owner, repo, days=CONTRIBUTORS_WINDOW_DAYS):
     commits_pages = budget.effective_cap(_REPO_COMMITS_PAGES, "repo_commits_pages")
     for page in range(1, commits_pages + 1):
         commits = _require_list(
-            gh_api(endpoint, {"since": since, "per_page": "100", "page": str(page)}),
+            _call_gh_api(endpoint, {"since": since, "per_page": "100", "page": str(page)}),
             endpoint,
         )
         if not commits:
@@ -2045,7 +2156,7 @@ def count_recent_contributors(owner, repo, days=CONTRIBUTORS_WINDOW_DAYS):
 def _repo_push_info(owner, repo, window_days=HEALTH_WINDOW_DAYS):
     """Fetch the repo record; return (pushed_at, pushed_recently)."""
     endpoint = f"repos/{owner}/{repo}"
-    data = _require_dict(gh_api(endpoint), endpoint)
+    data = _require_dict(_call_gh_api(endpoint), endpoint)
     pushed_at = data.get("pushed_at") or ""
     pushed_recently = False
     if pushed_at:
@@ -2094,7 +2205,7 @@ def _repo_recent_merges(owner, repo, cutoff, pulls_pages):
     for page in range(1, pulls_pages + 1):
         pulls_endpoint = f"repos/{owner}/{repo}/pulls"
         prs = _require_list(
-            gh_api(
+            _call_gh_api(
                 pulls_endpoint,
                 {
                     "state": "closed",
@@ -2129,9 +2240,11 @@ def check_repo_health(owner, repo, window_days=HEALTH_WINDOW_DAYS):
     workers = min(3, budget.current().batch_workers)
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            push_future = pool.submit(_repo_push_info, owner, repo, window_days)
-            merges_future = pool.submit(_repo_recent_merges, owner, repo, cutoff, pulls_pages)
-            contributors_future = pool.submit(count_recent_contributors, owner, repo)
+            push_future = submit_with_context(pool, _repo_push_info, owner, repo, window_days)
+            merges_future = submit_with_context(
+                pool, _repo_recent_merges, owner, repo, cutoff, pulls_pages
+            )
+            contributors_future = submit_with_context(pool, count_recent_contributors, owner, repo)
             pushed_at, pushed_recently = push_future.result()
             recent_merges = merges_future.result()
             contributors = contributors_future.result()
@@ -2146,6 +2259,131 @@ def check_repo_health(owner, repo, window_days=HEALTH_WINDOW_DAYS):
         "contributors": contributors,
         "contributors_window_days": CONTRIBUTORS_WINDOW_DAYS,
     }
+
+
+def _base_findings(owner, repo, number, issue, thresholds=None):
+    """Build the normalized findings dict with neutral placeholders for unrun stages."""
+    return {
+        "target": f"{owner}/{repo}#{number}",
+        "issue": issue,
+        "linked_prs": [],
+        "claimants": [],
+        # Stale-claim decay settings (issue #83). decide() reads them here
+        # so the early-stop checks below weaken signals exactly like the
+        # final verdict does.
+        "thresholds": thresholds or default_thresholds(),
+        # Neutral placeholders for stages not yet fetched: decide() reads
+        # "not-checked" / a skipped-healthy repo as no signal either way.
+        # recent_merges is 0 (not 1) so welcoming_signals() stays silent;
+        # pushed_recently=True keeps decide() neutral on its own.
+        "ai_policy": {
+            "verdict": "not-checked",
+            "snippet": "",
+            "source": None,
+        },
+        "repo_health": {
+            "pushed_at": None,
+            "pushed_recently": True,
+            "recent_merges": 0,
+            "contributors": 0,
+            "contributors_window_days": CONTRIBUTORS_WINDOW_DAYS,
+            "skipped": True,
+        },
+        # Which evidence scans stopped early at the page cap. decide() uses
+        # this to avoid a silent GO on incomplete evidence. The REST issue
+        # payload carries every label, so "labels" is always False here;
+        # the key exists for shape parity with the GraphQL findings.
+        "scan_truncated": {
+            "timeline": False,
+            "comments": False,
+            "labels": False,
+        },
+        # Stages never fetched because decide() already reported TAKEN.
+        # format_human() renders these as "not checked" so a skipped stage
+        # is never presented as an observed fact.
+        "stages_skipped": ["timeline", "claimants", "ai_policy", "repo_health"],
+    }
+
+
+def _get_repo_ai_policy(owner, repo, repo_memo=None):
+    if repo_memo is None:
+        return check_ai_policy(owner, repo)
+    return repo_memo.get(("ai_policy", owner, repo), lambda: check_ai_policy(owner, repo))
+
+
+def _get_repo_health(owner, repo, repo_memo=None):
+    if repo_memo is None:
+        return check_repo_health(owner, repo)
+    return repo_memo.get(("repo_health", owner, repo), lambda: check_repo_health(owner, repo))
+
+
+def _early_stop_hit(findings, stop_on_caution):
+    verdict = decide(findings)[0]
+    return verdict != GO if stop_on_caution else verdict == TAKEN
+
+
+def _run_issue_and_timeline(
+    owner, repo, number, payload=None, thresholds=None, stop_on_caution=False
+):
+    """Run issue + timeline stages, stopping early when decisive."""
+    issue = check_issue(owner, repo, number, payload=payload)
+    findings = _base_findings(owner, repo, number, issue, thresholds)
+    if _early_stop_hit(findings, stop_on_caution):
+        return findings, True
+    linked_prs, timeline_truncated = check_timeline(
+        owner,
+        repo,
+        number,
+        pr_idle_days=findings["thresholds"].get("pr_idle_days", DEFAULT_PR_IDLE_DAYS),
+    )
+    findings["linked_prs"] = linked_prs
+    findings["scan_truncated"]["timeline"] = timeline_truncated
+    findings["stages_skipped"] = ["claimants", "ai_policy", "repo_health"]
+    if _early_stop_hit(findings, stop_on_caution):
+        return findings, True
+    return findings, False
+
+
+def run_phase1_checks(owner, repo, number, me=None, payload=None, thresholds=None):
+    """Phase 1 for discover: issue, timeline, and claimant checks only.
+
+    Stops early as soon as the issue is not GO (TAKEN or CAUTION), leaving
+    the expensive repo-level checks (ai_policy, repo_health) unfetched
+    until phase 2 runs on survivors.
+    """
+    findings, stopped = _run_issue_and_timeline(
+        owner,
+        repo,
+        number,
+        payload=payload,
+        thresholds=thresholds,
+        stop_on_caution=True,
+    )
+    if stopped:
+        return findings, None, False
+    claimants, claim_comments, comments_truncated = check_claimants(owner, repo, number, me=me)
+    findings["claimants"] = claimants
+    findings["scan_truncated"]["comments"] = comments_truncated
+    findings["stages_skipped"] = ["ai_policy", "repo_health"]
+    return findings, claim_comments, comments_truncated
+
+
+def complete_repo_stages(findings, owner, repo, repo_memo=None):
+    """Phase 2 for discover: fetch ai_policy and repo_health for phase-1 survivors."""
+    workers = min(2, budget.current().batch_workers)
+    if workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            policy_future = submit_with_context(pool, _get_repo_ai_policy, owner, repo, repo_memo)
+            health_future = submit_with_context(pool, _get_repo_health, owner, repo, repo_memo)
+            ai_policy = policy_future.result()
+            repo_health = health_future.result()
+    else:
+        ai_policy = _get_repo_ai_policy(owner, repo, repo_memo)
+        repo_health = _get_repo_health(owner, repo, repo_memo)
+    findings["ai_policy"] = ai_policy
+    findings["repo_health"] = repo_health
+    findings["stages_skipped"] = []
+    return findings
 
 
 def run_checks(
@@ -2195,59 +2433,15 @@ def run_checks(
     TAKEN. Every TAKEN-capable signal (issue state/assignees, then linked
     PRs) is fully fetched before its decide() check runs (issue #125).
     """
-    issue = check_issue(owner, repo, number, payload=payload)
-    findings = {
-        "target": f"{owner}/{repo}#{number}",
-        "issue": issue,
-        "linked_prs": [],
-        "claimants": [],
-        # Stale-claim decay settings (issue #83). decide() reads them here
-        # so the early-stop checks below weaken signals exactly like the
-        # final verdict does.
-        "thresholds": thresholds or default_thresholds(),
-        # Neutral placeholders for stages not yet fetched: decide() reads
-        # "not-checked" / a skipped-healthy repo as no signal either way.
-        # recent_merges is 0 (not 1) so welcoming_signals() stays silent;
-        # pushed_recently=True keeps decide() neutral on its own.
-        "ai_policy": {
-            "verdict": "not-checked",
-            "snippet": "",
-            "source": None,
-        },
-        "repo_health": {
-            "pushed_at": None,
-            "pushed_recently": True,
-            "recent_merges": 0,
-            "contributors": 0,
-            "contributors_window_days": CONTRIBUTORS_WINDOW_DAYS,
-            "skipped": True,
-        },
-        # Which evidence scans stopped early at the page cap. decide() uses
-        # this to avoid a silent GO on incomplete evidence. The REST issue
-        # payload carries every label, so "labels" is always False here;
-        # the key exists for shape parity with the GraphQL findings.
-        "scan_truncated": {
-            "timeline": False,
-            "comments": False,
-            "labels": False,
-        },
-        # Stages never fetched because decide() already reported TAKEN.
-        # format_human() renders these as "not checked" so a skipped stage
-        # is never presented as an observed fact.
-        "stages_skipped": ["timeline", "claimants", "ai_policy", "repo_health"],
-    }
-    if decide(findings)[0] == TAKEN:
-        return _finish(findings, include_comments)
-    linked_prs, timeline_truncated = check_timeline(
+    findings, stopped = _run_issue_and_timeline(
         owner,
         repo,
         number,
-        pr_idle_days=findings["thresholds"].get("pr_idle_days", DEFAULT_PR_IDLE_DAYS),
+        payload=payload,
+        thresholds=thresholds,
+        stop_on_caution=False,
     )
-    findings["linked_prs"] = linked_prs
-    findings["scan_truncated"]["timeline"] = timeline_truncated
-    findings["stages_skipped"] = ["claimants", "ai_policy", "repo_health"]
-    if decide(findings)[0] == TAKEN:
+    if stopped:
         return _finish(findings, include_comments)
 
     # The tail stages are provably independent: no decide() runs between
@@ -2259,30 +2453,22 @@ def run_checks(
     #
     # Repo-level stages go through the per-run memo when one is supplied:
     # one fetch per repo instead of one per candidate.
-    def _get_policy():
-        if repo_memo is None:
-            return check_ai_policy(owner, repo)
-        return repo_memo.get(("ai_policy", owner, repo), lambda: check_ai_policy(owner, repo))
-
-    def _get_health():
-        if repo_memo is None:
-            return check_repo_health(owner, repo)
-        return repo_memo.get(("repo_health", owner, repo), lambda: check_repo_health(owner, repo))
-
     claim_comments = None
     workers = min(3, budget.current().batch_workers)
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            claimants_future = pool.submit(check_claimants, owner, repo, number, me=me)
-            policy_future = pool.submit(_get_policy)
-            health_future = pool.submit(_get_health)
+            claimants_future = submit_with_context(
+                pool, check_claimants, owner, repo, number, me=me
+            )
+            policy_future = submit_with_context(pool, _get_repo_ai_policy, owner, repo, repo_memo)
+            health_future = submit_with_context(pool, _get_repo_health, owner, repo, repo_memo)
             claimants, claim_comments, comments_truncated = claimants_future.result()
             ai_policy = policy_future.result()
             repo_health = health_future.result()
     else:
         claimants, claim_comments, comments_truncated = check_claimants(owner, repo, number, me=me)
-        ai_policy = _get_policy()
-        repo_health = _get_health()
+        ai_policy = _get_repo_ai_policy(owner, repo, repo_memo)
+        repo_health = _get_repo_health(owner, repo, repo_memo)
     findings["claimants"] = claimants
     findings["scan_truncated"]["comments"] = comments_truncated
     findings["ai_policy"] = ai_policy
