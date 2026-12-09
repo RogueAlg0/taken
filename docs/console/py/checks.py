@@ -10,6 +10,7 @@ egress proxy swaps for the real credential.
 import base64
 import concurrent.futures
 import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -157,6 +158,17 @@ def record_api_call(endpoint: str) -> None:
         calls[endpoint] = calls.get(endpoint, 0) + 1
 
 
+def _unrecord_api_call(endpoint: str) -> None:
+    """Undo one API call count when an attempt failed before consuming quota."""
+    with _API_STATS_LOCK:
+        calls = _API_STATS["calls"]
+        count = calls.get(endpoint, 0)
+        if count <= 1:
+            calls.pop(endpoint, None)
+        else:
+            calls[endpoint] = count - 1
+
+
 def record_cache_result(hit: bool) -> None:
     """Count one cache lookup as a hit or a miss."""
     with _API_STATS_LOCK:
@@ -263,6 +275,7 @@ def rate_limit_snapshot() -> dict[str, Any] | None:
     totals stay honest. Never raises: returns None when unavailable.
     """
     try:
+        _acquire_call_budget()
         start = time.perf_counter()
         record_api_call("rate_limit")
         proc = subprocess.run(
@@ -445,61 +458,67 @@ class CallBudget:
     def __init__(self, limit: int | None = None) -> None:
         self.limit = limit
         self.used = 0
-        self._exhausted = limit is not None and limit <= 0
         self._lock = threading.Lock()
 
     def exhausted(self) -> bool:
-        """True once the configured call cap has been reached."""
+        """True when no uncached call slots remain."""
         with self._lock:
-            return self._exhausted or (self.limit is not None and self.used >= self.limit)
+            return self.limit is not None and self.used >= self.limit
 
     def acquire(self) -> None:
         """Consume one API call slot or raise CallBudgetExceeded at the cap."""
         with self._lock:
             if self.limit is not None and self.used >= self.limit:
-                self._exhausted = True
                 raise CallBudgetExceeded(f"API call budget cap ({self.limit}) reached")
             self.used += 1
-            if self.limit is not None and self.used >= self.limit:
-                self._exhausted = True
 
     def refund(self) -> None:
         """Refund one slot when an attempt did not consume budget (e.g. HTTP 304)."""
         with self._lock:
             if self.used > 0:
                 self.used -= 1
-                self._exhausted = self.limit is not None and self.used >= self.limit
 
 
-_CALL_BUDGET: CallBudget | None = None
-_CALL_BUDGET_LOCK = threading.Lock()
+_CALL_BUDGET_VAR: contextvars.ContextVar[CallBudget | None] = contextvars.ContextVar(
+    "taken_call_budget", default=None
+)
 
 
 @contextlib.contextmanager
 def call_budget_scope(limit: int | None = None):
-    """Bind a per-run CallBudget across worker threads for the scope."""
-    global _CALL_BUDGET
+    """Bind a per-run CallBudget via ContextVar for concurrent run isolation."""
     budget_obj = CallBudget(limit=limit)
-    with _CALL_BUDGET_LOCK:
-        prev = _CALL_BUDGET
-        _CALL_BUDGET = budget_obj
+    token = _CALL_BUDGET_VAR.set(budget_obj)
     try:
         yield budget_obj
     finally:
-        with _CALL_BUDGET_LOCK:
-            _CALL_BUDGET = prev
+        _CALL_BUDGET_VAR.reset(token)
+
+
+def submit_with_context(pool, fn, *args, **kwargs):
+    """Submit work to a ThreadPoolExecutor preserving the caller's ContextVars."""
+    ctx = contextvars.copy_context()
+    return pool.submit(ctx.run, fn, *args, **kwargs)
 
 
 def _acquire_call_budget() -> None:
-    budget_obj = _CALL_BUDGET
+    budget_obj = _CALL_BUDGET_VAR.get()
     if budget_obj is not None:
         budget_obj.acquire()
 
 
 def _refund_call_budget() -> None:
-    budget_obj = _CALL_BUDGET
+    budget_obj = _CALL_BUDGET_VAR.get()
     if budget_obj is not None:
         budget_obj.refund()
+
+
+def _on_transport_request(endpoint: str) -> None:
+    _acquire_call_budget()
+    record_api_call(endpoint)
+
+
+transport.set_request_hook(_on_transport_request)
 
 
 # Retry policy for the `gh` subprocess. Transient 5xx failures and rate-limit
@@ -1398,9 +1417,11 @@ def _httpx_single_attempt(endpoint, params, etag):
     Transport errors are mapped onto the taken error types here so the
     retry loop in _gh_api_run_httpx_impl stays readable (S3776).
     """
-    try:
+    custom_api_get = transport.api_get is not getattr(transport, "_ORIG_API_GET", None)
+    if custom_api_get:
         _acquire_call_budget()
         record_api_call(endpoint)
+    try:
         rest_start = time.perf_counter()
         if etag is None:
             status, body, headers = transport.api_get(endpoint, params, API_TIMEOUT)
@@ -1408,6 +1429,9 @@ def _httpx_single_attempt(endpoint, params, etag):
             status, body, headers = transport.api_get(endpoint, params, API_TIMEOUT, etag=etag)
         record_phase("rest", time.perf_counter() - rest_start)
     except transport.TransportAuthError:
+        if custom_api_get:
+            _refund_call_budget()
+            _unrecord_api_call(endpoint)
         raise
     except transport.TransportTimeout:
         raise TakenError(f"`gh api {endpoint}` timed out after {API_TIMEOUT}s") from None
@@ -1448,8 +1472,7 @@ def _gh_api_run_httpx_impl(endpoint, params, paced, etag=None):
             # current. Undo the call count for this attempt: a 304 is a
             # real HTTP request but consumes no rate-limit budget.
             _refund_call_budget()
-            with _API_STATS_LOCK:
-                _API_STATS["calls"][endpoint] -= 1
+            _unrecord_api_call(endpoint)
             raise _NotModified(endpoint)
         if status == 200:
             break
@@ -1747,7 +1770,7 @@ def _iter_timeline_pr_infos(parsed_prs):
     workers = min(len(parsed_prs), budget.current().batch_workers)
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_timeline_pr_info, *p) for p in parsed_prs]
+            futures = [submit_with_context(pool, _timeline_pr_info, *p) for p in parsed_prs]
             for future in futures:
                 yield future.result()
     else:
@@ -2193,9 +2216,11 @@ def check_repo_health(owner, repo, window_days=HEALTH_WINDOW_DAYS):
     workers = min(3, budget.current().batch_workers)
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            push_future = pool.submit(_repo_push_info, owner, repo, window_days)
-            merges_future = pool.submit(_repo_recent_merges, owner, repo, cutoff, pulls_pages)
-            contributors_future = pool.submit(count_recent_contributors, owner, repo)
+            push_future = submit_with_context(pool, _repo_push_info, owner, repo, window_days)
+            merges_future = submit_with_context(
+                pool, _repo_recent_merges, owner, repo, cutoff, pulls_pages
+            )
+            contributors_future = submit_with_context(pool, count_recent_contributors, owner, repo)
             pushed_at, pushed_recently = push_future.result()
             recent_merges = merges_future.result()
             contributors = contributors_future.result()
@@ -2324,8 +2349,8 @@ def complete_repo_stages(findings, owner, repo, repo_memo=None):
     workers = min(2, budget.current().batch_workers)
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            policy_future = pool.submit(_get_repo_ai_policy, owner, repo, repo_memo)
-            health_future = pool.submit(_get_repo_health, owner, repo, repo_memo)
+            policy_future = submit_with_context(pool, _get_repo_ai_policy, owner, repo, repo_memo)
+            health_future = submit_with_context(pool, _get_repo_health, owner, repo, repo_memo)
             ai_policy = policy_future.result()
             repo_health = health_future.result()
     else:
@@ -2408,9 +2433,11 @@ def run_checks(
     workers = min(3, budget.current().batch_workers)
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            claimants_future = pool.submit(check_claimants, owner, repo, number, me=me)
-            policy_future = pool.submit(_get_repo_ai_policy, owner, repo, repo_memo)
-            health_future = pool.submit(_get_repo_health, owner, repo, repo_memo)
+            claimants_future = submit_with_context(
+                pool, check_claimants, owner, repo, number, me=me
+            )
+            policy_future = submit_with_context(pool, _get_repo_ai_policy, owner, repo, repo_memo)
+            health_future = submit_with_context(pool, _get_repo_health, owner, repo, repo_memo)
             claimants, claim_comments, comments_truncated = claimants_future.result()
             ai_policy = policy_future.result()
             repo_health = health_future.result()

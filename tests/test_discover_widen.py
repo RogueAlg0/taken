@@ -2,12 +2,14 @@
 
 import base64
 import json
+import threading
+import time
 import zlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from taken import budget, checks, cli, discover, graphql
+from taken import budget, checks, cli, discover, graphql, transport
 
 
 def _uid(login):
@@ -450,6 +452,15 @@ def test_budget_calls_ignores_cache_hits(monkeypatch, tmp_path):
 
     monkeypatch.setenv("TAKEN_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(checks, "_CACHE_ENABLED", True)
+    monkeypatch.setattr(checks, "_IDENTITY", 12345)
+    monkeypatch.setattr(checks, "_IDENTITY_FETCHED", True)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 9, 4, 0, 0, tzinfo=tz or timezone.utc)
+
+    monkeypatch.setattr(checks, "datetime", FixedDatetime)
     monkeypatch.setattr(checks, "_IDENTITY", 12345)
     monkeypatch.setattr(checks, "_IDENTITY_FETCHED", True)
 
@@ -933,3 +944,604 @@ def test_phase2_submit_raise_restores_survivor_queue():
         verifier.submit_next(ExplodingPool())
     assert list(verifier.phase2_queue) == [(0, survivor)]
     assert verifier.in_flight == {}
+
+
+# --- PR review fixes: transport budget, GraphQL two-phase, cache/304, contextvars ---
+
+
+def test_httpx_auth_fallback_does_not_double_count_rest(monkeypatch):
+    monkeypatch.setenv("TAKEN_TRANSPORT", "httpx")
+    monkeypatch.setattr(checks, "_CACHE_ENABLED", False)
+    monkeypatch.setattr(transport, "_resolve_bearer", lambda: None)
+
+    class Proc:
+        returncode = 0
+        stdout = json.dumps({"state": "closed", "title": "x"})
+        stderr = ""
+
+    monkeypatch.setattr(checks.subprocess, "run", lambda *_a, **_kw: Proc())
+    with checks.call_budget_scope(1) as cb:
+        data = checks.gh_api("repos/o/r/issues/1")
+        assert data["state"] == "closed"
+        assert cb.used == 1
+        assert checks.api_stats_data()["calls"] == {"repos/o/r/issues/1": 1}
+
+
+def test_httpx_auth_fallback_does_not_double_count_graphql(monkeypatch):
+    monkeypatch.setattr(checks, "_CACHE_ENABLED", False)
+    monkeypatch.setattr(transport, "_resolve_bearer", lambda: None)
+
+    class Proc:
+        returncode = 0
+        stdout = json.dumps({"state": "closed", "title": "x", "labels": [], "assignees": []})
+        stderr = ""
+
+    monkeypatch.setattr(checks.subprocess, "run", lambda *_a, **_kw: Proc())
+    with checks.call_budget_scope(1) as cb:
+        findings = graphql.run_checks_with_fallback("o", "r", 1, mode="httpx")
+        assert findings["transport"] == "rest"
+        assert "httpx" in findings["transport_fallback"]
+        assert cb.used == 1
+        assert checks.api_stats_data()["calls"] == {"repos/o/r/issues/1": 1}
+
+
+def test_httpx_401_refresh_retry_counts_each_http_request_rest(monkeypatch):
+    monkeypatch.setenv("TAKEN_TRANSPORT", "httpx")
+    monkeypatch.setattr(checks, "_CACHE_ENABLED", False)
+    tokens = iter(["expired-token", "fresh-token", "expired-token", "fresh-token"])
+    monkeypatch.setattr(transport, "_resolve_bearer", lambda: next(tokens))
+    monkeypatch.setattr(transport, "_surrogate", "stale-surrogate")
+    monkeypatch.setattr(transport, "_clear_surrogate", lambda: None)
+    sent = []
+
+    def fake_single_get(endpoint, params, bearer, timeout, etag=None):
+        sent.append(bearer)
+        if len(sent) % 2 == 1:
+            return 401, "", {}
+        return 200, json.dumps({"ok": True}), {}
+
+    monkeypatch.setattr(transport, "_single_get", fake_single_get)
+
+    with checks.call_budget_scope(1) as cb1:
+        with pytest.raises(checks.CallBudgetExceeded):
+            checks.gh_api("repos/o/r")
+        assert sent == ["expired-token"]
+        assert cb1.used == 1
+
+    sent.clear()
+    with checks.call_budget_scope(2) as cb2:
+        data = checks.gh_api("repos/o/r")
+        assert data == {"ok": True}
+        assert sent == ["expired-token", "fresh-token"]
+        assert cb2.used == 2
+
+
+def test_httpx_401_refresh_retry_counts_each_http_request_graphql(monkeypatch):
+    monkeypatch.setattr(checks, "_CACHE_ENABLED", False)
+    tokens = iter(["expired-token", "fresh-token", "expired-token", "fresh-token"])
+    monkeypatch.setattr(transport, "_resolve_bearer", lambda: next(tokens))
+    monkeypatch.setattr(transport, "_surrogate", "stale-surrogate")
+    monkeypatch.setattr(transport, "_clear_surrogate", lambda: None)
+    posts = []
+
+    def fake_post(query, variables, bearer, timeout):
+        posts.append(bearer)
+        if len(posts) % 2 == 1:
+            return 401, ""
+        return 200, json.dumps({"data": {"viewer": {"login": "alice"}}})
+
+    monkeypatch.setattr(transport, "_single_graphql_post", fake_post)
+
+    with checks.call_budget_scope(1) as cb1:
+        with pytest.raises(checks.CallBudgetExceeded):
+            graphql.graphql_via_httpx("query Q { x }", {})
+        assert posts == ["expired-token"]
+        assert cb1.used == 1
+
+    posts.clear()
+    with checks.call_budget_scope(2) as cb2:
+        payload = graphql.graphql_via_httpx("query Q { x }", {})
+        assert payload["data"]["viewer"]["login"] == "alice"
+        assert posts == ["expired-token", "fresh-token"]
+        assert cb2.used == 2
+
+
+def _gql_phase_fixture():
+    items = [
+        _search_item("o", "r_go", 1, days_ago=1),
+        _search_item("o", "r_banned", 2, days_ago=1),
+        _search_item("o", "r_closed", 3, days_ago=1),
+        _search_item("o", "r_claimed", 4, days_ago=1),
+    ]
+    issues = {
+        ("o", "r_go", 1): {"state": "OPEN", "comments": []},
+        ("o", "r_banned", 2): {"state": "OPEN", "comments": []},
+        ("o", "r_closed", 3): {"state": "CLOSED", "comments": []},
+        ("o", "r_claimed", 4): {
+            "state": "OPEN",
+            "comments": [
+                {
+                    "author": {"login": "claimer", "databaseId": _uid("claimer")},
+                    "body": "I'll take this",
+                    "createdAt": _ts(1),
+                    "url": "https://github.com/o/r_claimed/issues/4#issuecomment-1",
+                }
+            ],
+        },
+    }
+    repos = {
+        "r_go": {"contributors": 4, "ai_text": "Be kind."},
+        "r_banned": {"contributors": 4, "ai_text": "We do not accept AI-generated PRs."},
+        "r_closed": {"contributors": 4, "ai_text": "Be kind."},
+        "r_claimed": {"contributors": 4, "ai_text": "Be kind."},
+    }
+    return items, issues, repos
+
+
+def _make_gql_query_handler(issues, repos, call_log):
+    def issue_block(owner, repo, number):
+        spec = issues[(owner, repo, number)]
+        c_nodes = spec.get("comments", [])
+        return {
+            "state": spec.get("state", "OPEN"),
+            "title": f"{repo} issue {number}",
+            "url": f"https://github.com/{owner}/{repo}/issues/{number}",
+            "createdAt": _ts(10),
+            "author": {"login": "alice", "databaseId": _uid("alice")},
+            "milestone": None,
+            "assignees": {"nodes": []},
+            "labels": {
+                "totalCount": 0,
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [],
+            },
+            "comments": {
+                "totalCount": len(c_nodes),
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": c_nodes,
+            },
+            "timelineItems": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [],
+            },
+        }
+
+    def repo_block(repo):
+        spec = repos[repo]
+        ai_text = spec.get("ai_text")
+        return {
+            "pushedAt": _ts(1),
+            "ai1": {"text": ai_text} if ai_text is not None else None,
+            "ai2": None,
+            "ai3": None,
+            "ai4": None,
+            "mergedPRs": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{"mergedAt": _ts(2), "updatedAt": _ts(2)}],
+            },
+            "defaultBranchRef": {
+                "target": {
+                    "history": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [
+                            {
+                                "author": {
+                                    "user": {"login": f"dev{k}", "databaseId": _uid(f"dev{k}")},
+                                    "email": None,
+                                }
+                            }
+                            for k in range(spec.get("contributors", 3))
+                        ],
+                    }
+                }
+            },
+        }
+
+    def fake_gql(query, variables):
+        call_log.append((query, dict(variables)))
+        owner = variables["owner"]
+        repo = variables["repo"]
+        if query == graphql.PHASE1_ISSUE_QUERY:
+            repo_data = {"issue": issue_block(owner, repo, variables["number"])}
+        elif query == graphql.REPO_STAGES_QUERY:
+            repo_data = repo_block(repo)
+        else:
+            repo_data = {**repo_block(repo), "issue": issue_block(owner, repo, variables["number"])}
+        return {
+            "data": {
+                "repository": repo_data,
+                "rateLimit": {"limit": 5000, "cost": 1, "remaining": 4999, "resetAt": None},
+            }
+        }
+
+    return fake_gql
+
+
+def test_graphql_two_phase_eliminates_before_repo_stages_and_filters_phase2(monkeypatch):
+    items, issues, repos = _gql_phase_fixture()
+    gql_calls = []
+    comment_fetches = []
+
+    monkeypatch.setattr(
+        discover,
+        "_collect_candidates",
+        lambda *_a, **_kw: (
+            [
+                ("o", item["repository_url"].rsplit("/", 1)[-1], item["number"], item)
+                for item in items
+            ],
+            [("good first issue", len(items), len(items))],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        graphql, "graphql_via_gh", _make_gql_query_handler(issues, repos, gql_calls)
+    )
+    monkeypatch.setattr(
+        checks,
+        "fetch_comments",
+        lambda owner, repo, num: (comment_fetches.append(repo) or [], False),
+    )
+    budget.activate(identity="someone")
+
+    results = discover.discover(discover.DiscoverOptions(jobs=1, mode="graphql"))
+    assert [r["target"] for r in results] == ["o/r_go#1"]
+    phase1_repos = {v["repo"] for q, v in gql_calls if q == graphql.PHASE1_ISSUE_QUERY}
+    phase2_repos = {v["repo"] for q, v in gql_calls if q == graphql.REPO_STAGES_QUERY}
+    assert phase1_repos == {"r_go", "r_banned", "r_closed", "r_claimed"}
+    assert phase2_repos == {"r_go", "r_banned"}
+    assert all(q in (graphql.PHASE1_ISSUE_QUERY, graphql.REPO_STAGES_QUERY) for q, _ in gql_calls)
+    assert comment_fetches == ["r_go"]
+
+
+def test_graphql_two_phase_matches_full_graphql_and_memoizes_same_repo(monkeypatch):
+    items = [
+        _search_item("o", "shared", 10, days_ago=1, comments=1),
+        _search_item("o", "shared", 11, days_ago=2),
+        _search_item("o", "shared", 12, days_ago=1, state="closed"),
+    ]
+    issues = {
+        ("o", "shared", 10): {"state": "OPEN", "comments": []},
+        ("o", "shared", 11): {"state": "OPEN", "comments": []},
+        ("o", "shared", 12): {"state": "CLOSED", "comments": []},
+    }
+    repos = {"shared": {"contributors": 4, "ai_text": "Welcome contributors."}}
+    gql_calls = []
+
+    monkeypatch.setattr(
+        discover,
+        "_collect_candidates",
+        lambda *_a, **_kw: (
+            [("o", "shared", item["number"], item) for item in items],
+            [("good first issue", len(items), len(items))],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        graphql, "graphql_via_gh", _make_gql_query_handler(issues, repos, gql_calls)
+    )
+    monkeypatch.setattr(checks, "fetch_comments", lambda *_a, **_kw: ([], False))
+    budget.activate(identity="someone")
+
+    two_phase = discover.discover(discover.DiscoverOptions(jobs=1, mode="graphql", two_phase=True))
+    repo_stage_calls = [v for q, v in gql_calls if q == graphql.REPO_STAGES_QUERY]
+    assert len(repo_stage_calls) == 1
+
+    gql_calls.clear()
+    full = discover.discover(discover.DiscoverOptions(jobs=1, mode="graphql", two_phase=False))
+    assert (
+        [r["target"] for r in two_phase]
+        == [r["target"] for r in full]
+        == ["o/shared#10", "o/shared#11"]
+    )
+    assert [r["score"] for r in two_phase] == [r["score"] for r in full]
+
+
+def test_graphql_two_phase_fallback_to_rest_in_phase1_and_phase2(monkeypatch):
+    items = [
+        _search_item("o", "r1", 1, days_ago=1),
+        _search_item("o", "r2", 2, days_ago=1),
+    ]
+    issues = {("o", "r1", 1): {"state": "OPEN"}, ("o", "r2", 2): {"state": "OPEN"}}
+    repos = {
+        "r1": {"contributors": 4, "ai_text": "Welcome"},
+        "r2": {"contributors": 4, "ai_text": "We do not accept AI-generated PRs."},
+    }
+    gql_calls = []
+    base_gql = _make_gql_query_handler(issues, repos, gql_calls)
+
+    def flaky_gql(query, variables):
+        if query == graphql.PHASE1_ISSUE_QUERY and variables["repo"] == "r1":
+            raise checks.TakenError("phase1 gql error")
+        if query == graphql.REPO_STAGES_QUERY and variables["repo"] == "r2":
+            raise checks.TakenError("phase2 gql error")
+        return base_gql(query, variables)
+
+    rest_repos = {
+        ("o", "r1"): {"contributors": 4, "contributing": "Welcome"},
+        ("o", "r2"): {"contributors": 4, "contributing": "We do not accept AI-generated PRs."},
+    }
+    rest_issues = {("o", "r1", 1): {"issue": items[0]}, ("o", "r2", 2): {"issue": items[1]}}
+    monkeypatch.setattr(
+        discover,
+        "_collect_candidates",
+        lambda *_a, **_kw: (
+            [
+                ("o", "r1", 1, items[0]),
+                ("o", "r2", 2, items[1]),
+            ],
+            [("good first issue", 2, 2)],
+            [],
+        ),
+    )
+    monkeypatch.setattr(graphql, "graphql_via_gh", flaky_gql)
+    monkeypatch.setattr(checks, "gh_api", _make_multi_repo_api(items, rest_repos, rest_issues))
+    budget.activate(identity="someone")
+
+    results = discover.discover(discover.DiscoverOptions(jobs=1, mode="graphql"))
+    assert [r["target"] for r in results] == ["o/r1#1"]
+    assert results[0]["findings"]["transport"] == "rest"
+
+
+def test_budget_cap_still_completes_warm_cached_and_payload_candidates(monkeypatch, tmp_path):
+    class Proc:
+        def __init__(self, payload):
+            self.returncode = 0
+            self.stdout = json.dumps(payload)
+            self.stderr = ""
+
+    monkeypatch.setenv("TAKEN_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(checks, "_CACHE_ENABLED", True)
+    monkeypatch.setattr(checks, "_IDENTITY", 12345)
+    monkeypatch.setattr(checks, "_IDENTITY_FETCHED", True)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 9, 4, 0, 0, tzinfo=tz or timezone.utc)
+
+    monkeypatch.setattr(checks, "datetime", FixedDatetime)
+
+    item1 = _search_item("o", "r1", 1, days_ago=1)
+    item2 = _search_item("o", "r2", 2, days_ago=1)
+    item3_closed = _search_item("o", "r3", 3, days_ago=1, state="closed")
+    search_items = [item2]
+    all_items = [item1, item2, item3_closed]
+    real_calls = []
+
+    def fake_run(cmd, capture_output=None, text=None, timeout=None):
+        endpoint = cmd[4]
+        real_calls.append(endpoint)
+        if endpoint == "search/issues":
+            return Proc(
+                {
+                    "total_count": len(search_items),
+                    "incomplete_results": False,
+                    "items": search_items,
+                }
+            )
+        if endpoint.endswith("/timeline") or endpoint.endswith("/comments"):
+            return Proc([])
+        if "/contents/" in endpoint:
+            return Proc({"content": base64.b64encode(b"Be kind.").decode("ascii")})
+        if endpoint.endswith("/pulls") or endpoint.endswith("/commits"):
+            return Proc([])
+        if endpoint.startswith("repos/o/"):
+            return Proc({"pushed_at": _ts(1)})
+        raise AssertionError(f"unexpected subprocess cmd: {cmd}")
+
+    monkeypatch.setattr(checks.subprocess, "run", fake_run)
+    # Warm cache for o/r2#2 only.
+    warm = discover.discover(discover.DiscoverOptions(jobs=1, mode="rest"))
+    assert [r["target"] for r in warm] == ["o/r2#2"]
+
+    search_items = all_items
+    real_calls.clear()
+    # budget_calls=1 lets search run (1 call, hitting cap), yet cached r2#2 and
+    # payload-decided closed r3#3 still complete with 0 extra network calls.
+    monkeypatch.setattr(
+        discover,
+        "_collect_candidates",
+        lambda *_a, **_kw: (
+            [
+                ("o", "r1", 1, item1),
+                ("o", "r2", 2, item2),
+                ("o", "r3", 3, item3_closed),
+            ],
+            [("good first issue", 3, 3)],
+            [],
+        ),
+    )
+    partial = discover.discover(
+        discover.DiscoverOptions(jobs=1, mode="rest", allocation="recency", budget_calls=1)
+    )
+    assert [r["target"] for r in partial] == ["o/r2#2"]
+    assert partial.budget_exhausted is True
+    assert partial.api_calls == 1
+    assert real_calls == ["repos/o/r1/issues/1/timeline"]
+
+
+def test_budget_304_refund_reopens_budget_for_next_cold_candidate(monkeypatch, tmp_path):
+    monkeypatch.setenv("TAKEN_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("TAKEN_TRANSPORT", "httpx")
+    monkeypatch.setattr(checks, "_CACHE_ENABLED", True)
+    monkeypatch.setattr(checks, "_IDENTITY", 12345)
+    monkeypatch.setattr(checks, "_IDENTITY_FETCHED", True)
+    monkeypatch.setattr(transport, "_resolve_bearer", lambda: "token")
+
+    # Seed an expired ETag entry for r1/issues/1 so its first check triggers a 304 refund.
+    key = checks._cache_key("repos/o/r1/issues/1", None)
+    namespaced = checks._namespaced_key(key)
+    path = checks._cache_file(namespaced)
+    import os
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(
+            {
+                "fetched_at": time.time() - 999999,
+                "etag": '"v1"',
+                "data": {
+                    "state": "closed",
+                    "title": "closed",
+                    "labels": [],
+                    "assignees": [],
+                    "comments": 0,
+                    "user": {"id": 1, "login": "a"},
+                    "html_url": "https://github.com/o/r1/issues/1",
+                    "created_at": _ts(5),
+                },
+            },
+            handle,
+        )
+
+    seen_calls = []
+
+    def fake_single_get(endpoint, params, bearer, timeout, etag=None):
+        seen_calls.append((endpoint, etag))
+        if endpoint == "repos/o/r1/issues/1" and etag == '"v1"':
+            return 304, "", {"etag": '"v1"'}
+        return 200, json.dumps({"state": "closed", "title": "closed"}), {}
+
+    monkeypatch.setattr(transport, "_single_get", fake_single_get)
+    # Remove required payload fields so both candidates execute GETs.
+    monkeypatch.setattr(
+        discover,
+        "_collect_candidates",
+        lambda *_a, **_kw: (
+            [
+                ("o", "r1", 1, {"number": 1, "updated_at": _ts(1)}),
+                ("o", "r2", 2, {"number": 2, "updated_at": _ts(1)}),
+            ],
+            [("good first issue", 2, 2)],
+            [],
+        ),
+    )
+
+    results = discover.discover(
+        discover.DiscoverOptions(jobs=1, mode="rest", allocation="recency", budget_calls=1)
+    )
+    assert results == []
+    assert results.verified == 2
+    assert results.budget_exhausted is False
+    assert results.api_calls == 1
+    assert seen_calls == [("repos/o/r1/issues/1", '"v1"'), ("repos/o/r2/issues/2", None)]
+
+
+def test_concurrent_discover_calls_isolate_call_budgets(monkeypatch):
+    items = [_search_item("o", f"r{i}", i) for i in range(1, 4)]
+    repos = {("o", f"r{i}"): {"contributors": 3} for i in range(1, 4)}
+    issues = {("o", f"r{i}", i): {"issue": items[i - 1]} for i in range(1, 4)}
+    base = _make_multi_repo_api(items, repos, issues)
+    barrier = threading.Barrier(2)
+
+    def synchronized_api(endpoint, params=None):
+        if endpoint == "repos/o/r1/issues/1/timeline":
+            barrier.wait(timeout=5)
+        return base(endpoint, params)
+
+    monkeypatch.setattr(checks, "gh_api", synchronized_api)
+    out = {}
+
+    def run_tight():
+        out["tight"] = discover.discover(
+            discover.DiscoverOptions(jobs=2, mode="rest", allocation="recency", budget_calls=2)
+        )
+
+    def run_wide():
+        out["wide"] = discover.discover(
+            discover.DiscoverOptions(jobs=2, mode="rest", allocation="recency", budget_calls=50)
+        )
+
+    t1 = threading.Thread(target=run_tight)
+    t2 = threading.Thread(target=run_wide)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert out["tight"].budget_exhausted is True
+    assert out["tight"].api_calls == 2
+    assert out["wide"].budget_exhausted is False
+    assert len(out["wide"]) == 3
+
+
+def test_spend_summary_api_calls_matches_budget_report_with_rate_limit(monkeypatch, capsys):
+    class Proc:
+        def __init__(self, payload):
+            self.returncode = 0
+            self.stdout = json.dumps(payload)
+            self.stderr = ""
+
+    items = [_search_item("o", "r1", 1)]
+    repos = {("o", "r1"): {"contributors": 3}}
+    issues = {("o", "r1", 1): {"issue": items[0]}}
+    base = _make_multi_repo_api(items, repos, issues)
+
+    monkeypatch.setattr(checks, "gh_api", base)
+    monkeypatch.setattr(checks, "_github_identity", lambda: "someone")
+    monkeypatch.setattr(
+        checks.subprocess,
+        "run",
+        lambda *_a, **_kw: Proc(
+            {
+                "resources": {
+                    "core": {"remaining": 4999, "limit": 5000, "reset": 0},
+                    "search": {"remaining": 29, "limit": 30, "reset": 0},
+                    "graphql": {"remaining": 4999, "limit": 5000, "reset": 0},
+                }
+            }
+        ),
+    )
+
+    assert cli.main(["--discover", "--rest", "--jobs", "1", "--json"]) == 0
+    out = capsys.readouterr()
+    payload = json.loads(out.out)
+    spend = payload["api_calls"]
+    reported = checks.budget_report()["requests_used"]
+    assert spend == reported
+    assert f"{spend} API calls" in out.err
+    assert f"{reported} requests used" in out.err
+
+
+def test_authenticated_pool_above_1000_caps_and_warns(monkeypatch):
+    budget.activate(identity="someone")
+    warnings = []
+    seen_per_page = []
+
+    def fake_api(endpoint, params=None):
+        seen_per_page.append((params or {}).get("per_page"))
+        return {"total_count": 0, "incomplete_results": False, "items": []}
+
+    monkeypatch.setattr(checks, "gh_api", fake_api)
+    results = discover.discover(
+        discover.DiscoverOptions(pool=1500, on_budget_warning=warnings.append)
+    )
+    assert results == []
+    assert seen_per_page == ["100"]
+    assert any("1,000" in w or "1000" in w for w in warnings)
+
+
+def test_budget_calls_and_stop_after_concurrent_workers(monkeypatch):
+    items = [_search_item("o", f"r{i}", i, days_ago=1) for i in range(1, 13)]
+    repos = {("o", f"r{i}"): {"pushed_days_ago": 1, "contributors": 3} for i in range(1, 13)}
+    issues = {("o", f"r{i}", i): {"issue": items[i - 1]} for i in range(1, 13)}
+    calls = []
+    monkeypatch.setattr(
+        checks, "gh_api", _make_multi_repo_api(items, repos, issues, call_log=calls)
+    )
+    budget.activate(identity="someone")
+
+    capped = discover.discover(
+        discover.DiscoverOptions(jobs=4, mode="rest", allocation="recency", budget_calls=15)
+    )
+    assert capped.budget_exhausted is True
+    assert capped.api_calls <= 15
+    assert len(calls) <= 15
+
+    calls.clear()
+    stopped = discover.discover(
+        discover.DiscoverOptions(jobs=4, mode="rest", allocation="recency", stop_after=2, limit=10)
+    )
+    assert len(stopped) == 2
+    assert stopped.truncated is True
