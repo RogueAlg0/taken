@@ -203,6 +203,12 @@ def build_parser():
     )
     parser.add_argument("--json", action="store_true", help="print the full findings as JSON.")
     parser.add_argument(
+        "--utc",
+        action="store_true",
+        help="show absolute times (such as rate limit resets) in UTC instead of "
+        "your local timezone; JSON output always carries an explicit offset.",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="print an API usage summary (calls per endpoint, cache hits/misses) "
@@ -486,6 +492,8 @@ def main(argv=None):
         return run_clear_cache()
     if args.no_cache:
         checks._CACHE_ENABLED = False
+    if args.utc:
+        checks._DISPLAY_UTC = True
     targets = list(args.targets)
     file_error = _read_targets_file(args, targets)
     if file_error is not None:

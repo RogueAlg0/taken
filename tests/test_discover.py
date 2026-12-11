@@ -796,6 +796,7 @@ def _pool(*repos):
 
 def test_short_budget_warns_and_still_verifies(faked, monkeypatch):
     monkeypatch.setattr(checks, "rate_limit_snapshot", lambda: _snapshot(core=2))
+    monkeypatch.setattr(checks, "_DISPLAY_UTC", True)
     warnings = []
     options = discover.DiscoverOptions(
         label="good first issue", jobs=1, on_budget_warning=warnings.append
@@ -807,7 +808,7 @@ def test_short_budget_warns_and_still_verifies(faked, monkeypatch):
     needed = 3 * discover.REST_CALLS_PER_CANDIDATE + discover.REST_CALLS_PER_REPO
     assert warnings == [
         f"rate limit: verifying 3 candidates may take about {needed} REST calls, "
-        "2 left until 2026-11-27T05:00:00+00:00; "
+        "2 left until 2026-11-27 05:00 UTC; "
         "continuing, since early stop usually spends less"
     ]
 
@@ -861,17 +862,18 @@ def test_rest_estimate_counts_each_repo_once():
 
 
 @pytest.mark.parametrize("mode", ["graphql", "persistent"])
-def test_graphql_modes_check_graphql_points_and_rest_calls(mode):
+def test_graphql_modes_check_graphql_points_and_rest_calls(mode, monkeypatch):
+    monkeypatch.setattr(checks, "_DISPLAY_UTC", True)
     pool = _pool("a", "b", "c")
     points = 3 * discover.GRAPHQL_POINTS_PER_CANDIDATE
     assert discover.budget_warnings(_snapshot(graphql=1), pool, mode) == [
         f"rate limit: verifying 3 candidates may take about {points} GraphQL points, "
-        "1 left until 2026-11-27T05:30:00+00:00; "
+        "1 left until 2026-11-27 05:30 UTC; "
         "continuing, since early stop usually spends less"
     ]
     # The GraphQL path still fetches comments over REST for GO candidates.
     [rest] = discover.budget_warnings(_snapshot(core=0), pool, mode)
-    assert "REST calls, 0 left until 2026-11-27T05:00:00+00:00" in rest
+    assert "REST calls, 0 left until 2026-11-27 05:00 UTC" in rest
     # A core budget the REST path would need, but GraphQL does not, is fine.
     core = 3 * discover.GRAPHQL_REST_CALLS_PER_CANDIDATE
     assert discover.budget_warnings(_snapshot(core=core), pool, mode) == []
@@ -892,9 +894,28 @@ def test_snapshot_without_numbers_does_not_warn():
 
 def test_cli_prints_budget_warning_to_stderr(faked, monkeypatch, capsys):
     monkeypatch.setattr(checks, "rate_limit_snapshot", lambda: _snapshot(core=2))
-    assert main(["--discover", "--label", "good first issue", "--rest"]) == 0
+    assert main(["--discover", "--label", "good first issue", "--rest", "--utc"]) == 0
     out = capsys.readouterr()
     assert len(out.out.strip("\n").splitlines()) == 2  # the run still finished
     warning = [line for line in out.err.splitlines() if line.startswith("warning: rate limit:")]
     assert len(warning) == 1
-    assert "2 left until 2026-11-27T05:00:00+00:00" in warning[0]
+    assert "2 left until 2026-11-27 05:00 UTC;" in warning[0]
+
+
+def _budget_warning(capsys, argv):
+    assert main(argv) == 0
+    err = capsys.readouterr().err
+    [warning] = [line for line in err.splitlines() if line.startswith("warning: rate limit:")]
+    return warning
+
+
+def test_cli_budget_warning_shows_local_time_unless_utc(
+    faked, monkeypatch, capsys, local_tz_minus_6
+):
+    """Issue #115: the reset time is shown in the local zone; --utc forces UTC."""
+    monkeypatch.setattr(checks, "rate_limit_snapshot", lambda: _snapshot(core=2))
+    argv = ["--discover", "--label", "good first issue", "--rest"]
+    local = _budget_warning(capsys, argv)
+    assert "2 left until 2026-11-26 23:00 UTC-06:00;" in local
+    utc = _budget_warning(capsys, [*argv, "--utc"])
+    assert "2 left until 2026-11-27 05:00 UTC;" in utc

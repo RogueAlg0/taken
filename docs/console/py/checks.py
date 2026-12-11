@@ -75,6 +75,39 @@ def days_since(ts, now=None):
     return max(0, (now - dt).days)
 
 
+# Set to True (via --utc) to show absolute timestamps in UTC instead of the
+# local timezone (issue #115). Display only: all time math stays in UTC.
+_DISPLAY_UTC = False
+
+
+def _display_tz():
+    """Timezone for human output: UTC under --utc, else None (the local zone)."""
+    return timezone.utc if _DISPLAY_UTC else None
+
+
+def display_time(dt):
+    """Format an aware datetime for humans, e.g. "2026-09-25 22:00 UTC-06:00".
+
+    Converts to the local timezone (UTC under --utc) and always names the
+    offset, so the reader never has to guess which zone a time is in.
+    """
+    shown = dt.astimezone(_display_tz())
+    offset = shown.utcoffset() or timedelta(0)
+    if not offset:
+        return f"{shown:%Y-%m-%d %H:%M} UTC"
+    sign = "-" if offset < timedelta(0) else "+"
+    minutes = abs(offset) // timedelta(minutes=1)
+    return f"{shown:%Y-%m-%d %H:%M} UTC{sign}{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def display_epoch(epoch):
+    """display_time() for a Unix epoch; None when the epoch is not a valid time."""
+    try:
+        return display_time(datetime.fromtimestamp(epoch, tz=timezone.utc))
+    except (TypeError, OverflowError, OSError, ValueError):
+        return None
+
+
 def pr_age_label(pr):
     """One-line age label for a linked-PR finding dict."""
     state = pr.get("state")
@@ -1441,12 +1474,9 @@ def _http_rate_limit_message(endpoint, reset_epoch=None, secondary=False):
             "No verdict was recorded."
         )
     when = " Check `gh api rate_limit` for the reset time."
-    if reset_epoch:
-        try:
-            reset_at = datetime.fromtimestamp(reset_epoch, tz=timezone.utc)
-            when = f" Rate limit resets {reset_at:%Y-%m-%d %H:%M} UTC."
-        except (OverflowError, OSError, ValueError):
-            pass
+    reset_at = display_epoch(reset_epoch) if reset_epoch else None
+    if reset_at:
+        when = f" Rate limit resets {reset_at}."
     return (
         f"GitHub API rate limit exceeded for `gh api {endpoint}`.{when} "
         "No verdict was recorded: wait for the reset instead of retrying."
