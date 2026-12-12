@@ -520,7 +520,7 @@ def discover_candidates(
             thresholds=thresholds,
         )
         results = discover.discover(options)
-    except (checks.TakenError, subprocess.TimeoutExpired) as exc:
+    except (checks.TakenError, subprocess.TimeoutExpired, ValueError) as exc:
         return {"effective_parameters": effective_parameters, **_error_payload(exc)}
     return {
         "effective_parameters": effective_parameters,
