@@ -12,21 +12,21 @@
     },
     {
       "file": "taken/cli.py",
-      "cc": 162,
-      "commits": 54,
-      "hotspot": 8748
+      "cc": 165,
+      "commits": 55,
+      "hotspot": 9075
+    },
+    {
+      "file": "taken/discover.py",
+      "cc": 192,
+      "commits": 39,
+      "hotspot": 7488
     },
     {
       "file": "taken/graphql.py",
       "cc": 235,
       "commits": 28,
       "hotspot": 6580
-    },
-    {
-      "file": "taken/discover.py",
-      "cc": 154,
-      "commits": 38,
-      "hotspot": 5852
     },
     {
       "file": "taken/health.py",
