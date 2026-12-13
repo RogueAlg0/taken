@@ -109,6 +109,8 @@ A clean issue, with your own volunteering comment filtered out:
 - `--json`: print the full findings as JSON instead of the human summary
 - `--me LOGIN`: ignore your own comments when scanning for claimants
 - `--no-cache`: bypass the one-hour API response cache
+- `--utc`: show absolute times, such as a rate limit reset, in UTC instead of
+  your local timezone (`--json` output always carries an explicit offset)
 - `--rest`: force the REST fetch path (the default is GraphQL for logged-in users)
 - `--health`: maintainer report for one repo instead of a contributor verdict
 

@@ -336,7 +336,8 @@ def _fetch_via_httpx_transport(query, variables):
     try:
         _status, payload = transport.api_graphql(query, variables)
     except transport.TransportRateLimited as exc:
-        when = f" (resets at {exc.reset_epoch})" if exc.reset_epoch else ""
+        reset_at = checks.display_epoch(exc.reset_epoch) if exc.reset_epoch else None
+        when = f" (resets at {reset_at})" if reset_at else ""
         raise checks.RateLimitError(
             f"GitHub GraphQL points budget exhausted{when}. "
             "Check `gh api rate_limit` for the reset time. No verdict was recorded."
