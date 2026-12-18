@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "label": "hotspots",
-  "message": "7 need attention",
+  "message": "8 need attention",
   "color": "orange",
   "files": [
     {
@@ -12,9 +12,9 @@
     },
     {
       "file": "taken/discover.py",
-      "cc": 303,
-      "commits": 40,
-      "hotspot": 12120
+      "cc": 308,
+      "commits": 41,
+      "hotspot": 12628
     },
     {
       "file": "taken/cli.py",
@@ -27,6 +27,12 @@
       "cc": 259,
       "commits": 29,
       "hotspot": 7511
+    },
+    {
+      "file": "taken/mcp_server.py",
+      "cc": 51,
+      "commits": 36,
+      "hotspot": 1836
     },
     {
       "file": "taken/transport.py",
