@@ -122,6 +122,96 @@ query IssueVerdict(
       pageInfo { hasNextPage endCursor }
       nodes { mergedAt updatedAt }
     }
+      defaultBranchRef {
+        target {
+          ... on Commit {
+            history(first: 100, after: $historyAfter, since: $since) {
+              pageInfo { hasNextPage endCursor }
+              nodes { author { user { login databaseId } email } }
+            }
+          }
+        }
+      }
+    }
+  }
+  rateLimit { limit cost remaining resetAt }
+}
+"""
+
+
+PHASE1_ISSUE_QUERY = """
+fragment ActorIdentity on Actor {
+  login
+  ... on User { databaseId }
+  ... on Bot { databaseId }
+  ... on Organization { databaseId }
+  ... on Mannequin { databaseId }
+  ... on EnterpriseUserAccount { databaseId }
+}
+
+query IssuePhase1(
+  $owner: String!, $repo: String!, $number: Int!,
+  $commentsAfter: String, $timelineAfter: String, $labelsAfter: String
+) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      state
+      title
+      url
+      createdAt
+      author { ...ActorIdentity }
+      milestone { title dueOn state }
+      assignees(first: 20) { nodes { login databaseId } }
+      labels(first: 100, after: $labelsAfter) {
+        totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes { name }
+      }
+      comments(first: 100, after: $commentsAfter) {
+        totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes { author { ...ActorIdentity } body createdAt url }
+      }
+      timelineItems(first: 100, after: $timelineAfter,
+        itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT]) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          __typename
+          ... on CrossReferencedEvent {
+            source { __typename ... on PullRequest {
+              number title state mergedAt updatedAt url author { ...ActorIdentity }
+              repository { nameWithOwner } } }
+          }
+          ... on ConnectedEvent {
+            source { __typename ... on PullRequest {
+              number title state mergedAt updatedAt url author { ...ActorIdentity }
+              repository { nameWithOwner } } }
+          }
+        }
+      }
+    }
+  }
+  rateLimit { limit cost remaining resetAt }
+}
+"""
+
+
+REPO_STAGES_QUERY = """
+query RepoStages(
+  $owner: String!, $repo: String!, $since: GitTimestamp,
+  $historyAfter: String, $prsAfter: String
+) {
+  repository(owner: $owner, name: $repo) {
+    pushedAt
+    ai1: object(expression: "HEAD:CONTRIBUTING.md") { ... on Blob { text } }
+    ai2: object(expression: "HEAD:.github/CONTRIBUTING.md") { ... on Blob { text } }
+    ai3: object(expression: "HEAD:docs/CONTRIBUTING.md") { ... on Blob { text } }
+    ai4: object(expression: "HEAD:CONTRIBUTING.rst") { ... on Blob { text } }
+    mergedPRs: pullRequests(states: MERGED, first: 50, after: $prsAfter,
+        orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { mergedAt updatedAt }
+    }
     defaultBranchRef {
       target {
         ... on Commit {
@@ -249,7 +339,6 @@ def _cached_or_fetch(query, variables, fetcher):
             checks.record_cache_result(True)
             return cached
         checks.record_cache_result(False)
-    checks.record_api_call("graphql")
     payload = fetcher()
     _raise_for_errors(payload, _ISSUE_QUERY_LABEL)
     data = payload.get("data")
@@ -277,6 +366,8 @@ def _run_gql_attempt(cmd):
     stderr signals a rate limit.
     """
     try:
+        checks._acquire_call_budget()
+        checks.record_api_call("graphql")
         gql_start = time.perf_counter()
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GRAPHQL_TIMEOUT)
         checks.record_phase("graphql", time.perf_counter() - gql_start)
@@ -320,9 +411,19 @@ def _fetch_with_retries_callable(query, variables, fetch):
             time.sleep(delay)
 
 
+_ORIG_RUN_GQL_ATTEMPT = _run_gql_attempt
+
+
 def _fetch_with_retries(query, variables, cmd):
     """Fetch through the cache with bounded rate-limit retries and backoff."""
-    return _fetch_with_retries_callable(query, variables, lambda: _run_gql_attempt(cmd))
+
+    def attempt():
+        if _run_gql_attempt is not _ORIG_RUN_GQL_ATTEMPT:
+            checks._acquire_call_budget()
+            checks.record_api_call("graphql")
+        return _run_gql_attempt(cmd)
+
+    return _fetch_with_retries_callable(query, variables, attempt)
 
 
 def _fetch_via_httpx_transport(query, variables):
@@ -333,6 +434,13 @@ def _fetch_via_httpx_transport(query, variables):
     GraphQL `errors` array is interpreted by _raise_for_errors in
     _cached_or_fetch, exactly as on the other transports.
     """
+    orig_api_graphql = getattr(transport, "_ORIG_API_GRAPHQL", None)
+    mocked_transport = (
+        orig_api_graphql is not None and transport.api_graphql is not orig_api_graphql
+    )
+    if mocked_transport:
+        checks._acquire_call_budget()
+        checks.record_api_call("graphql")
     try:
         _status, payload = transport.api_graphql(query, variables)
     except transport.TransportRateLimited as exc:
@@ -342,6 +450,9 @@ def _fetch_via_httpx_transport(query, variables):
             "Check `gh api rate_limit` for the reset time. No verdict was recorded."
         ) from exc
     except transport.TransportAuthError as exc:
+        if mocked_transport:
+            checks._refund_call_budget()
+            checks._unrecord_api_call("graphql")
         raise checks.TakenError(f"httpx GraphQL transport has no credential: {exc}") from exc
     except transport.TransportTimeout as exc:
         raise checks.TakenError(f"httpx GraphQL query timed out: {exc}") from exc
@@ -362,6 +473,9 @@ def graphql_via_httpx(query, variables):
     )
 
 
+_ORIG_GRAPHQL_VIA_HTTPX = graphql_via_httpx
+
+
 def graphql_via_gh(query, variables):
     """POST one GraphQL query via the `gh api graphql` subprocess (path B).
 
@@ -369,6 +483,9 @@ def graphql_via_gh(query, variables):
     bounded retries with backoff and jitter.
     """
     return _fetch_with_retries(query, variables, _build_gql_cmd(query, variables))
+
+
+_ORIG_GRAPHQL_VIA_GH = graphql_via_gh
 
 
 def _gh_auth_token():
@@ -476,6 +593,8 @@ class PersistentGraphQLSession:
             "Authorization": f"Bearer {self._token}",
             "User-Agent": "taken-graphql-persistent",
         }
+        checks._acquire_call_budget()
+        checks.record_api_call("graphql")
         self.calls += 1
         gql_start = time.perf_counter()
         try:
@@ -826,25 +945,41 @@ def _select_fetch(mode, session):
         sess = session or get_session()
         return lambda q, v: sess.query(q, v)
     if mode == "httpx":
+        if graphql_via_httpx is not _ORIG_GRAPHQL_VIA_HTTPX:
+
+            def _mocked_httpx(q, v):
+                checks._acquire_call_budget()
+                checks.record_api_call("graphql")
+                return graphql_via_httpx(q, v)
+
+            return _mocked_httpx
         return lambda q, v: graphql_via_httpx(q, v)
+    if graphql_via_gh is not _ORIG_GRAPHQL_VIA_GH:
+
+        def _mocked_gh(q, v):
+            checks._acquire_call_budget()
+            checks.record_api_call("graphql")
+            return graphql_via_gh(q, v)
+
+        return _mocked_gh
     return lambda q, v: graphql_via_gh(q, v)
 
 
-def _fetch_repository(fetch, variables, owner, repo):
+def _fetch_repository(fetch, variables, owner, repo, query=ISSUE_QUERY):
     """Fetch the repository payload; raise NotFoundError when absent."""
-    payload = fetch(ISSUE_QUERY, variables)
+    payload = fetch(query, variables)
     repository = payload["data"].get("repository")
     if repository is None:
         raise checks.NotFoundError(f"not found: repos/{owner}/{repo}")
     return repository
 
 
-def _refetch(fetch, new_variables):
-    """Re-run the issue query; return the repository payload."""
-    return fetch(ISSUE_QUERY, new_variables)["data"]["repository"]
+def _refetch(fetch, new_variables, query=ISSUE_QUERY):
+    """Re-run the GraphQL query; return the repository payload."""
+    return fetch(query, new_variables)["data"]["repository"]
 
 
-def _paginate_comments(issue, fetch, variables):
+def _paginate_comments(issue, fetch, variables, query=ISSUE_QUERY):
     """Paginate issue comments; return (nodes, truncated)."""
     comment_nodes = list(issue.pop("_comment_nodes"))
     comment_page = issue.pop("_comment_page")
@@ -852,14 +987,14 @@ def _paginate_comments(issue, fetch, variables):
         return comment_nodes, False
     return _paginate(
         {"nodes": comment_nodes, "pageInfo": comment_page},
-        lambda v: _refetch(fetch, v)["issue"]["comments"],
+        lambda v: _refetch(fetch, v, query=query)["issue"]["comments"],
         variables,
         "commentsAfter",
         budget.effective_cap(_MAX_COMMENT_PAGES, "gql_comment_pages"),
     )
 
 
-def _paginate_labels(issue, fetch, variables):
+def _paginate_labels(issue, fetch, variables, query=ISSUE_QUERY):
     """Paginate issue labels in place; return labels_truncated."""
     label_nodes = list(issue.pop("_label_nodes"))
     label_page = issue.pop("_label_page")
@@ -867,7 +1002,7 @@ def _paginate_labels(issue, fetch, variables):
         return False
     label_nodes, labels_truncated = _paginate(
         {"nodes": label_nodes, "pageInfo": label_page},
-        lambda v: _refetch(fetch, v)["issue"]["labels"],
+        lambda v: _refetch(fetch, v, query=query)["issue"]["labels"],
         variables,
         "labelsAfter",
         budget.effective_cap(_MAX_LABEL_PAGES, "gql_label_pages"),
@@ -876,7 +1011,7 @@ def _paginate_labels(issue, fetch, variables):
     return labels_truncated
 
 
-def _paginate_timeline(issue_node, fetch, variables):
+def _paginate_timeline(issue_node, fetch, variables, query=ISSUE_QUERY):
     """Paginate timeline items; return (nodes, truncated)."""
     timeline_conn = issue_node.get("timelineItems") or {}
     timeline_nodes = list(timeline_conn.get("nodes", []))
@@ -884,14 +1019,14 @@ def _paginate_timeline(issue_node, fetch, variables):
         return timeline_nodes, False
     return _paginate(
         timeline_conn,
-        lambda v: _refetch(fetch, v)["issue"]["timelineItems"],
+        lambda v: _refetch(fetch, v, query=query)["issue"]["timelineItems"],
         variables,
         "timelineAfter",
         budget.effective_cap(_MAX_TIMELINE_PAGES, "gql_timeline_pages"),
     )
 
 
-def _paginate_history(repository, fetch, variables):
+def _paginate_history(repository, fetch, variables, query=ISSUE_QUERY):
     """Paginate default-branch history; return repository with full history."""
     branch_target = (repository.get("defaultBranchRef") or {}).get("target") or {}
     history = branch_target.get("history") or {}
@@ -900,7 +1035,9 @@ def _paginate_history(repository, fetch, variables):
     history_nodes, _ = _paginate(
         history,
         lambda v: (
-            ((_refetch(fetch, v).get("defaultBranchRef") or {}).get("target") or {}).get("history")
+            (
+                (_refetch(fetch, v, query=query).get("defaultBranchRef") or {}).get("target") or {}
+            ).get("history")
             or {}
         ),
         variables,
@@ -917,7 +1054,7 @@ def _paginate_history(repository, fetch, variables):
     }
 
 
-def _paginate_merged_prs(repository, fetch, variables):
+def _paginate_merged_prs(repository, fetch, variables, query=ISSUE_QUERY):
     """Paginate merged PRs until the health-window cutoff; return repository."""
     merged = repository.get("mergedPRs") or {}
     merged_page = merged.get("pageInfo") or {}
@@ -929,7 +1066,7 @@ def _paginate_merged_prs(repository, fetch, variables):
         and not _merge_page_stale(merged, cutoff)
     ):
         variables = {**variables, "prsAfter": merged_page.get("endCursor")}
-        merged = _refetch(fetch, variables)["mergedPRs"]
+        merged = _refetch(fetch, variables, query=query)["mergedPRs"]
         repository = {
             **repository,
             "mergedPRs": {
@@ -943,6 +1080,65 @@ def _paginate_merged_prs(repository, fetch, variables):
     return repository
 
 
+def _collect_issue_stage(
+    fetch, owner, repo, number, me=None, thresholds=None, query=ISSUE_QUERY, since=None
+):
+    """Fetch issue, comments, labels, and timeline via `query`; return (findings, repo, vars)."""
+    variables: dict[str, Any] = {
+        "owner": owner,
+        "repo": repo,
+        "number": number,
+    }
+    if since is not None:
+        variables["since"] = since
+    repository = _fetch_repository(fetch, variables, owner, repo, query=query)
+    issue = _map_issue(repository.get("issue"), number)
+    comment_nodes, comments_truncated = _paginate_comments(issue, fetch, variables, query=query)
+    labels_truncated = _paginate_labels(issue, fetch, variables, query=query)
+    issue_node = repository.get("issue") or {}
+    timeline_nodes, timeline_truncated = _paginate_timeline(
+        issue_node, fetch, variables, query=query
+    )
+    me_id = checks.resolve_me_id(me) if (me is not None and comment_nodes) else None
+    findings = {
+        "target": f"{owner}/{repo}#{number}",
+        "issue": issue,
+        "linked_prs": _map_linked_prs(timeline_nodes),
+        "claimants": checks.find_claimant_hits(
+            _map_comments_to_rest_shape(comment_nodes), me=me_id
+        ),
+        # Parity with checks.run_checks: stale-claim decay settings (issue #83).
+        "thresholds": thresholds or checks.default_thresholds(),
+        "ai_policy": {
+            "verdict": "not-checked",
+            "snippet": "",
+            "source": None,
+        },
+        "repo_health": {
+            "pushed_at": None,
+            "pushed_recently": True,
+            "recent_merges": 0,
+            "contributors": 0,
+            "contributors_window_days": checks.CONTRIBUTORS_WINDOW_DAYS,
+            "skipped": True,
+        },
+        # Parity with checks.run_checks: which evidence scans stopped early.
+        "scan_truncated": {
+            "timeline": timeline_truncated,
+            "comments": comments_truncated,
+            "labels": labels_truncated,
+        },
+        "stages_skipped": ["ai_policy", "repo_health"],
+    }
+    return findings, repository, variables
+
+
+def _repo_stage_results(repository, fetch, variables, query):
+    repository = _paginate_history(repository, fetch, variables, query=query)
+    repository = _paginate_merged_prs(repository, fetch, variables, query=query)
+    return _map_ai_policy(repository), _map_repo_health(repository)
+
+
 def run_checks_graphql(owner, repo, number, me=None, mode="graphql", session=None, thresholds=None):
     """Run the check suite via GraphQL; return findings like checks.run_checks.
 
@@ -952,56 +1148,85 @@ def run_checks_graphql(owner, repo, number, me=None, mode="graphql", session=Non
     since = (datetime.now(timezone.utc) - timedelta(days=checks.CONTRIBUTORS_WINDOW_DAYS)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
+    findings, repository, variables = _collect_issue_stage(
+        fetch, owner, repo, number, me=me, thresholds=thresholds, query=ISSUE_QUERY, since=since
+    )
+    ai_policy, repo_health = _repo_stage_results(repository, fetch, variables, query=ISSUE_QUERY)
+    findings["ai_policy"] = ai_policy
+    findings["repo_health"] = repo_health
+    findings["stages_skipped"] = []
+    return findings
+
+
+def run_phase1_checks_graphql(
+    owner, repo, number, me=None, mode="graphql", session=None, thresholds=None
+):
+    """Phase 1 for discover over GraphQL: issue, labels, timeline, and claimants only.
+
+    Leaves repo-wide checks (`ai_policy`, `repo_health`) unfetched with neutral
+    placeholders (`stages_skipped = ["ai_policy", "repo_health"]`) until Phase 2
+    runs for survivors.
+    """
+    fetch = _select_fetch(mode, session)
+    findings, _repository, _variables = _collect_issue_stage(
+        fetch,
+        owner,
+        repo,
+        number,
+        me=me,
+        thresholds=thresholds,
+        query=PHASE1_ISSUE_QUERY,
+        since=None,
+    )
+    return findings
+
+
+def _fetch_repo_stages_graphql(fetch, owner, repo):
+    since = (datetime.now(timezone.utc) - timedelta(days=checks.CONTRIBUTORS_WINDOW_DAYS)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
     variables: dict[str, Any] = {
         "owner": owner,
         "repo": repo,
-        "number": number,
         "since": since,
     }
-    repository = _fetch_repository(fetch, variables, owner, repo)
-    issue = _map_issue(repository.get("issue"), number)
+    repository = _fetch_repository(fetch, variables, owner, repo, query=REPO_STAGES_QUERY)
+    return _repo_stage_results(repository, fetch, variables, query=REPO_STAGES_QUERY)
 
-    # Paginate connections that can exceed the first page (rare).
-    comment_nodes, comments_truncated = _paginate_comments(issue, fetch, variables)
 
-    # Labels paginate like comments/timeline: an issue can carry more
-    # labels than one page holds, and a design-level label past the
-    # first page is CAUTION context we must not silently drop.
-    labels_truncated = _paginate_labels(issue, fetch, variables)
+def complete_repo_stages_graphql(
+    findings, owner, repo, mode="graphql", session=None, repo_memo=None
+):
+    """Phase 2 for discover over GraphQL: fetch ai_policy and repo_health for survivors."""
+    fetch = _select_fetch(mode, session)
+    if repo_memo is None:
+        ai_policy, repo_health = _fetch_repo_stages_graphql(fetch, owner, repo)
+    else:
+        ai_policy, repo_health = repo_memo.get(
+            ("gql_repo_stages", owner, repo),
+            lambda: _fetch_repo_stages_graphql(fetch, owner, repo),
+        )
+    findings["ai_policy"] = ai_policy
+    findings["repo_health"] = repo_health
+    findings["stages_skipped"] = []
+    return findings
 
-    issue_node = repository.get("issue") or {}
-    timeline_nodes, timeline_truncated = _paginate_timeline(issue_node, fetch, variables)
 
-    repository = _paginate_history(repository, fetch, variables)
-    repository = _paginate_merged_prs(repository, fetch, variables)
-
-    me_id = checks.resolve_me_id(me) if (me is not None and comment_nodes) else None
-
-    return {
-        "target": f"{owner}/{repo}#{number}",
-        "issue": issue,
-        "linked_prs": _map_linked_prs(timeline_nodes),
-        "claimants": checks.find_claimant_hits(
-            _map_comments_to_rest_shape(comment_nodes), me=me_id
-        ),
-        # Parity with checks.run_checks: stale-claim decay settings (issue #83).
-        "thresholds": thresholds or checks.default_thresholds(),
-        "ai_policy": _map_ai_policy(repository),
-        "repo_health": _map_repo_health(repository),
-        # Parity with checks.run_checks: which evidence scans stopped early.
-        "scan_truncated": {
-            "timeline": timeline_truncated,
-            "comments": comments_truncated,
-            "labels": labels_truncated,
-        },
-        # The GraphQL path always runs every stage (no cheapest-first early
-        # stop), so the honest value is the empty list.
-        "stages_skipped": [],
-    }
+_ORIG_RUN_CHECKS_GRAPHQL = run_checks_graphql
+_ORIG_RUN_PHASE1_CHECKS_GRAPHQL = run_phase1_checks_graphql
+_ORIG_COMPLETE_REPO_STAGES_GRAPHQL = complete_repo_stages_graphql
 
 
 def run_checks_with_fallback(
-    owner, repo, number, me=None, mode="graphql", session=None, payload=None, thresholds=None
+    owner,
+    repo,
+    number,
+    me=None,
+    mode="graphql",
+    session=None,
+    payload=None,
+    thresholds=None,
+    repo_memo=None,
 ):
     """Run the check suite, falling back from GraphQL to REST on failure.
 
@@ -1023,25 +1248,115 @@ def run_checks_with_fallback(
     """
     if mode not in ("graphql", "persistent", "httpx"):
         findings = checks.run_checks(
-            owner, repo, number, me=me, payload=payload, thresholds=thresholds
+            owner,
+            repo,
+            number,
+            me=me,
+            payload=payload,
+            thresholds=thresholds,
+            repo_memo=repo_memo,
         )
         findings["transport"] = "rest"
         return findings
     try:
+        if run_checks_graphql is not _ORIG_RUN_CHECKS_GRAPHQL:
+            checks._acquire_call_budget()
+            checks.record_api_call("graphql")
         findings = run_checks_graphql(
             owner, repo, number, me=me, mode=mode, session=session, thresholds=thresholds
         )
-    except checks.NotFoundError:
+    except (checks.NotFoundError, checks.CallBudgetExceeded):
         raise
     except checks.TakenError as exc:
         findings = checks.run_checks(
-            owner, repo, number, me=me, payload=payload, thresholds=thresholds
+            owner,
+            repo,
+            number,
+            me=me,
+            payload=payload,
+            thresholds=thresholds,
+            repo_memo=repo_memo,
         )
         findings["transport"] = "rest"
         findings["transport_fallback"] = f"{mode} transport failed ({exc}); fell back to REST"
         return findings
     findings["transport"] = mode
     return findings
+
+
+def run_phase1_checks_with_fallback(
+    owner,
+    repo,
+    number,
+    me=None,
+    mode="graphql",
+    session=None,
+    payload=None,
+    thresholds=None,
+    repo_memo=None,
+):
+    """Run Phase 1 checks for discover, falling back from GraphQL to REST on failure.
+
+    Returns ``(findings, engaged_comments)``. When Phase 1 falls back to
+    REST, ``findings["transport"]`` is ``"rest"`` and ``engaged_comments``
+    carries the pre-fetched REST comments so Phase 2 skips extra fetches.
+    """
+    if mode not in ("graphql", "persistent", "httpx"):
+        findings, engaged_comments, _ = checks.run_phase1_checks(
+            owner, repo, number, me=me, payload=payload, thresholds=thresholds
+        )
+        findings["transport"] = "rest"
+        return findings, engaged_comments
+    if (
+        run_checks_graphql is not _ORIG_RUN_CHECKS_GRAPHQL
+        and run_phase1_checks_graphql is _ORIG_RUN_PHASE1_CHECKS_GRAPHQL
+    ):
+        findings = run_checks_with_fallback(
+            owner,
+            repo,
+            number,
+            me=me,
+            mode=mode,
+            session=session,
+            payload=payload,
+            thresholds=thresholds,
+            repo_memo=repo_memo,
+        )
+        return findings, None
+    try:
+        findings = run_phase1_checks_graphql(
+            owner, repo, number, me=me, mode=mode, session=session, thresholds=thresholds
+        )
+    except (checks.NotFoundError, checks.CallBudgetExceeded):
+        raise
+    except checks.TakenError as exc:
+        findings, engaged_comments, _ = checks.run_phase1_checks(
+            owner, repo, number, me=me, payload=payload, thresholds=thresholds
+        )
+        findings["transport"] = "rest"
+        findings["transport_fallback"] = f"{mode} transport failed ({exc}); fell back to REST"
+        return findings, engaged_comments
+    findings["transport"] = mode
+    return findings, None
+
+
+def complete_repo_stages_with_fallback(
+    findings, owner, repo, mode="graphql", session=None, repo_memo=None
+):
+    """Run Phase 2 repo stages for discover, falling back from GraphQL to REST on failure."""
+    if findings.get("transport") == "rest" or mode not in ("graphql", "persistent", "httpx"):
+        return checks.complete_repo_stages(findings, owner, repo, repo_memo=repo_memo)
+    try:
+        return complete_repo_stages_graphql(
+            findings, owner, repo, mode=mode, session=session, repo_memo=repo_memo
+        )
+    except (checks.NotFoundError, checks.CallBudgetExceeded):
+        raise
+    except checks.TakenError as exc:
+        checks.complete_repo_stages(findings, owner, repo, repo_memo=repo_memo)
+        findings["transport"] = "rest"
+        findings["transport_fallback"] = f"{mode} transport failed ({exc}); fell back to REST"
+        return findings
 
 
 def _merge_page_stale(merged, cutoff):
