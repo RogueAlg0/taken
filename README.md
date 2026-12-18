@@ -151,6 +151,9 @@ signal no aggregator filters on: maintainer responsiveness.
       6  octocat/hello-world#42  maintainer replied; updated 1d ago; repo pushed 0d ago
       4  octocat/other-repo#7    updated 3d ago; repo pushed 2d ago
 
+For discovery, `--label` and `--language` reject empty values and values with leading or
+trailing whitespace. Spaces inside values, such as `good first issue`, are allowed.
+
 Each line explains its own score. An open milestone on the issue adds one
 point (`milestoned: v1.0`); a closed one scores nothing and shows as
 `(closed)`. Candidates are verified in parallel (8 workers by default;
