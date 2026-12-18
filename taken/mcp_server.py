@@ -501,12 +501,16 @@ def discover_candidates(
     effective_parameters = {
         "limit": limit,
         "language": language,
-        "labels": [label] if label else list(discover.SEARCH_LABELS),
+        "labels": [label] if label is not None else list(discover.SEARCH_LABELS),
         "min_contributors": min_contributors,
         "me": me,
         "thresholds": thresholds,
     }
     try:
+        if label is not None:
+            discover.check_label(label)
+        if language is not None:
+            discover.check_language(language)
         options = discover.DiscoverOptions(
             limit=limit,
             language=language,

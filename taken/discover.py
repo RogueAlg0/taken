@@ -228,6 +228,10 @@ def check_label(label):
     so a label like `help" OR repo:x` would end the quotes early and the
     rest would be read as query syntax (issue #334).
     """
+    if not label.strip():
+        raise ValueError("label must not be empty")
+    if label != label.strip():
+        raise ValueError("label must not have leading or trailing whitespace")
     if '"' in label:
         raise ValueError(
             f"label {label!r} contains a double quote, which a search query can't hold"
@@ -261,7 +265,8 @@ def _resolve_labels(options):
         raise ValueError("specify either label or labels, not both")
     if options.labels is not None:
         return parse_labels(options.labels)
-    if options.label:
+    if options.label is not None:
+        check_label(options.label)
         return [options.label]
     return list(SEARCH_LABELS)
 
@@ -274,6 +279,10 @@ def check_language(language):
     the rest would be read as query syntax, the same way labels could before
     #334 (issue #550).
     """
+    if not language.strip():
+        raise ValueError("language must not be empty")
+    if language != language.strip():
+        raise ValueError("language must not have leading or trailing whitespace")
     if '"' in language:
         raise ValueError(
             f"language {language!r} contains a double quote, which a search query can't hold"
@@ -1375,6 +1384,8 @@ def discover(options=None):
             f"unknown allocation: {options.allocation!r} (expected 'bandit' or 'recency')"
         )
     labels = _resolve_labels(options)
+    if options.language is not None:
+        check_language(options.language)
     _warn_pool_cap(options)
     updated_after = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
     with checks.call_budget_scope(options.budget_calls) as call_budget:
