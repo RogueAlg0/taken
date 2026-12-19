@@ -846,6 +846,34 @@ def _collect_candidates(labels, language, updated_after, pool=None):
         if len(items) < per_page:
             break
         page += 1
+    return _assemble_search_results(
+        labels,
+        observed,
+        pool_size,
+        raw_count,
+        per_page,
+        total,
+        last_items,
+        page,
+        any_incomplete,
+        search_errors,
+        budget_exhausted,
+    )
+
+
+def _assemble_search_results(
+    labels,
+    observed,
+    pool_size,
+    raw_count,
+    per_page,
+    total,
+    last_items,
+    page,
+    any_incomplete,
+    search_errors,
+    budget_exhausted,
+):
     candidates = _CandidatePool(observed[:pool_size])
     candidates.budget_exhausted = budget_exhausted
     candidates.truncated = _search_truncated(
@@ -944,6 +972,32 @@ def _search_topic_repos(topic, language, labels):
     return repos, total, truncated
 
 
+def _fetch_topic_batches(candidates, repos, labels, language, updated_after, topic, per_page):
+    label_text = ", ".join(labels)
+    items = []
+    search_errors = []
+    pages = 0
+    total = 0
+    for start in range(0, len(repos), TOPIC_REPOS_PER_SEARCH):
+        batch = repos[start : start + TOPIC_REPOS_PER_SEARCH]
+        query = build_query(labels, language=language, updated_after=updated_after, repos=batch)
+        try:
+            page, page_total = checks.search_issues_page(query, per_page=per_page)
+        except checks.CallBudgetExceeded:
+            candidates.budget_exhausted = True
+            candidates.truncated = True
+            break
+        except checks.TakenError as exc:
+            where = f"repos {start + 1} to {start + len(batch)} of topic:{topic}"
+            search_errors.append((f"{label_text} in {where}", str(exc)))
+            continue
+        pages += 1
+        items.extend(page)
+        total = None if total is None or page_total is None else total + page_total
+        candidates.truncated |= getattr(page, "truncated", len(page) >= per_page)
+    return items, search_errors, pages, total
+
+
 def _collect_topic_candidates(labels, language, updated_after, topic, pool=None):
     """Repos first, then their issues: the --topic search (issue #169).
 
@@ -979,27 +1033,9 @@ def _collect_topic_candidates(labels, language, updated_after, topic, pool=None)
         return candidates, searched, []
     label_text = ", ".join(labels)
     per_page = _combined_page_size(pool_size)
-    items = []
-    search_errors = []
-    pages = 0
-    total = 0
-    for start in range(0, len(repos), TOPIC_REPOS_PER_SEARCH):
-        batch = repos[start : start + TOPIC_REPOS_PER_SEARCH]
-        query = build_query(labels, language=language, updated_after=updated_after, repos=batch)
-        try:
-            page, page_total = checks.search_issues_page(query, per_page=per_page)
-        except checks.CallBudgetExceeded:
-            candidates.budget_exhausted = True
-            candidates.truncated = True
-            break
-        except checks.TakenError as exc:
-            where = f"repos {start + 1} to {start + len(batch)} of topic:{topic}"
-            search_errors.append((f"{label_text} in {where}", str(exc)))
-            continue
-        pages += 1
-        items.extend(page)
-        total = None if total is None or page_total is None else total + page_total
-        candidates.truncated |= getattr(page, "truncated", len(page) >= per_page)
+    items, search_errors, pages, total = _fetch_topic_batches(
+        candidates, repos, labels, language, updated_after, topic, per_page
+    )
     if not pages and not candidates.budget_exhausted:
         raise checks.TakenError(search_errors[0][1])
     items.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
@@ -1231,15 +1267,14 @@ class _RollingVerifier:
         if isinstance(error, checks.CallBudgetExceeded):
             self.budget_exhausted = True
             self.verified = max(0, self.verified - 1)
-            return done
-        if error is None:
+        elif error is None:
             # A clean verification is one Bernoulli trial for the repo:
             # GO banked or not. A transport error says nothing about the
             # repo's yield, so it is skipped.
             self._record_bandit(idx, entry is not None)
-        if error is not None:
+        if error is not None and not isinstance(error, checks.CallBudgetExceeded):
             self.errors += 1
-        elif entry is not None:
+        elif error is None and entry is not None:
             self.ranked.append(entry)
             self.banked_scores.append(entry["score"])
         return done
@@ -1347,7 +1382,7 @@ def _warn_pool_cap(options):
         )
 
 
-def _resolve_discover_me(options, candidates, call_budget):
+def _resolve_discover_me(options, candidates):
     if options.me is None or not candidates:
         return options, False
     try:
@@ -1432,7 +1467,7 @@ def discover(options=None):
                 snapshot, candidates, options.mode, budget_calls=options.budget_calls
             ):
                 options.on_budget_warning(message)
-        resolved_options, me_budget_hit = _resolve_discover_me(options, candidates, call_budget)
+        resolved_options, me_budget_hit = _resolve_discover_me(options, candidates)
         if me_budget_hit:
             return _skip_verification(
                 candidates, total, search_limited, search_errors, call_budget.used, True

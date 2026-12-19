@@ -940,8 +940,9 @@ def test_phase2_submit_raise_restores_survivor_queue():
         def submit(self, *_a, **_kw):
             raise RuntimeError("pool shut down")
 
+    pool = ExplodingPool()
     with pytest.raises(RuntimeError, match="shut down"):
-        verifier.submit_next(ExplodingPool())
+        verifier.submit_next(pool)
     assert list(verifier.phase2_queue) == [(0, survivor)]
     assert verifier.in_flight == {}
 
