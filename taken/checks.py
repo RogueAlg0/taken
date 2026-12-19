@@ -9,6 +9,8 @@ egress proxy swaps for the real credential.
 
 import base64
 import concurrent.futures
+import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -23,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from taken import budget, transport
-from taken.verdict import FIRST_TIME_LABELS, TAKEN, age_phrase, decide
+from taken.verdict import FIRST_TIME_LABELS, GO, TAKEN, age_phrase, decide
 
 API_TIMEOUT = 60
 HEALTH_WINDOW_DAYS = 30
@@ -156,6 +158,17 @@ def record_api_call(endpoint: str) -> None:
         calls[endpoint] = calls.get(endpoint, 0) + 1
 
 
+def _unrecord_api_call(endpoint: str) -> None:
+    """Undo one API call count when an attempt failed before consuming quota."""
+    with _API_STATS_LOCK:
+        calls = _API_STATS["calls"]
+        count = calls.get(endpoint, 0)
+        if count <= 1:
+            calls.pop(endpoint, None)
+        else:
+            calls[endpoint] = count - 1
+
+
 def record_cache_result(hit: bool) -> None:
     """Count one cache lookup as a hit or a miss."""
     with _API_STATS_LOCK:
@@ -255,13 +268,14 @@ def _rate_limit_epoch_to_iso(epoch):
 
 
 def rate_limit_snapshot() -> dict[str, Any] | None:
-    """Best-effort GitHub rate-limit state for the --debug report.
+    """Best-effort GitHub rate-limit state for --debug and the discover preflight.
 
     Runs `gh api rate_limit` outside the response cache (caching would freeze
     the numbers) but records the call under the "rate_limit" endpoint so the
     totals stay honest. Never raises: returns None when unavailable.
     """
     try:
+        _acquire_call_budget()
         start = time.perf_counter()
         record_api_call("rate_limit")
         proc = subprocess.run(
@@ -274,6 +288,7 @@ def rate_limit_snapshot() -> dict[str, Any] | None:
         resources = (json.loads(proc.stdout or "{}") or {}).get("resources") or {}
         core = resources.get("core") or {}
         search = resources.get("search") or {}
+        graphql = resources.get("graphql") or {}
         return {
             "core_remaining": core.get("remaining"),
             "core_limit": core.get("limit"),
@@ -281,6 +296,9 @@ def rate_limit_snapshot() -> dict[str, Any] | None:
             "search_remaining": search.get("remaining"),
             "search_limit": search.get("limit"),
             "search_reset": _rate_limit_epoch_to_iso(search.get("reset")),
+            "graphql_remaining": graphql.get("remaining"),
+            "graphql_limit": graphql.get("limit"),
+            "graphql_reset": _rate_limit_epoch_to_iso(graphql.get("reset")),
         }
     except Exception:
         return None
@@ -385,6 +403,39 @@ def welcoming_signals(findings):
     return signals
 
 
+def milestone_text(milestone):
+    """One line for a milestone, or None when there is none.
+
+    Takes the findings shape or a raw REST milestone object. A closed
+    milestone is still shown, marked "(closed)": the maintainer did triage
+    the issue, but that plan is over.
+    """
+    if not isinstance(milestone, dict) or not milestone.get("title"):
+        return None
+    text = milestone["title"]
+    due_on = milestone.get("due_on")
+    if due_on:
+        text += f" (due {due_on[:10]})"
+    if _milestone_state(milestone) == "closed":
+        text += " (closed)"
+    return text
+
+
+def milestone_is_open(milestone):
+    """True when there is a milestone and its state is open."""
+    return milestone_text(milestone) is not None and _milestone_state(milestone) == "open"
+
+
+def milestone_summary(findings):
+    """One-line milestone summary for the issue, or None when it has none.
+
+    A milestone (especially one with a due date) means a maintainer has
+    planned for the issue. It comes from the issue payload the check suite
+    already fetches, so this adds no extra API calls.
+    """
+    return milestone_text((findings.get("issue") or {}).get("milestone"))
+
+
 class TakenError(Exception):
     """Something went wrong talking to GitHub."""
 
@@ -395,6 +446,79 @@ class NotFoundError(TakenError):
 
 class RateLimitError(TakenError):
     """GitHub API rate limit hit after retries: wait for the reset."""
+
+
+class CallBudgetExceeded(Exception):
+    """Raised when a run's API call budget cap is reached."""
+
+
+class CallBudget:
+    """Thread-safe API call counter and optional hard cap for a run."""
+
+    def __init__(self, limit: int | None = None) -> None:
+        self.limit = limit
+        self.used = 0
+        self._lock = threading.Lock()
+
+    def exhausted(self) -> bool:
+        """True when no uncached call slots remain."""
+        with self._lock:
+            return self.limit is not None and self.used >= self.limit
+
+    def acquire(self) -> None:
+        """Consume one API call slot or raise CallBudgetExceeded at the cap."""
+        with self._lock:
+            if self.limit is not None and self.used >= self.limit:
+                raise CallBudgetExceeded(f"API call budget cap ({self.limit}) reached")
+            self.used += 1
+
+    def refund(self) -> None:
+        """Refund one slot when an attempt did not consume budget (e.g. HTTP 304)."""
+        with self._lock:
+            if self.used > 0:
+                self.used -= 1
+
+
+_CALL_BUDGET_VAR: contextvars.ContextVar[CallBudget | None] = contextvars.ContextVar(
+    "taken_call_budget", default=None
+)
+
+
+@contextlib.contextmanager
+def call_budget_scope(limit: int | None = None):
+    """Bind a per-run CallBudget via ContextVar for concurrent run isolation."""
+    budget_obj = CallBudget(limit=limit)
+    token = _CALL_BUDGET_VAR.set(budget_obj)
+    try:
+        yield budget_obj
+    finally:
+        _CALL_BUDGET_VAR.reset(token)
+
+
+def submit_with_context(pool, fn, *args, **kwargs):
+    """Submit work to a ThreadPoolExecutor preserving the caller's ContextVars."""
+    ctx = contextvars.copy_context()
+    return pool.submit(ctx.run, fn, *args, **kwargs)
+
+
+def _acquire_call_budget() -> None:
+    budget_obj = _CALL_BUDGET_VAR.get()
+    if budget_obj is not None:
+        budget_obj.acquire()
+
+
+def _refund_call_budget() -> None:
+    budget_obj = _CALL_BUDGET_VAR.get()
+    if budget_obj is not None:
+        budget_obj.refund()
+
+
+def _on_transport_request(endpoint: str) -> None:
+    _acquire_call_budget()
+    record_api_call(endpoint)
+
+
+transport.set_request_hook(_on_transport_request)
 
 
 # Retry policy for the `gh` subprocess. Transient 5xx failures and rate-limit
@@ -470,9 +594,10 @@ def _require_dict(value, endpoint):
 class SearchResults(list):
     """Search rows retaining GitHub's partial-result signal."""
 
-    def __init__(self, items=(), *, truncated=False):
+    def __init__(self, items=(), *, truncated=False, incomplete=False):
         super().__init__(items)
         self.truncated = truncated
+        self.incomplete = incomplete
 
 
 def search_issues(query, per_page=50):
@@ -485,18 +610,18 @@ def search_issues(query, per_page=50):
     return items
 
 
-def search_issues_page(query, per_page=50):
+def search_issues_page(query, per_page=50, page=1):
     """Search issues and return (items, total_count).
 
     items is the one page the API returned (at most per_page); total_count
     is the number of matches the API reports, which can be far larger.
     total_count is None when the response has no integer there.
     """
+    params = {"q": query, "per_page": str(per_page), "sort": "updated", "order": "desc"}
+    if page > 1:
+        params["page"] = str(page)
     data = _require_dict(
-        gh_api(
-            "search/issues",
-            {"q": query, "per_page": str(per_page), "sort": "updated", "order": "desc"},
-        ),
+        _call_gh_api("search/issues", params),
         "search/issues",
     )
     items = data.get("items")
@@ -505,9 +630,12 @@ def search_issues_page(query, per_page=50):
     total = data.get("total_count")
     if not isinstance(total, int) or isinstance(total, bool):
         total = None
-    limited = bool(data.get("incomplete_results")) or (total is not None and total > len(items))
+    incomplete = bool(data.get("incomplete_results"))
+    limited = incomplete or (total is not None and total > len(items))
     return SearchResults(
-        items, truncated=limited or (total is None and len(items) >= per_page)
+        items,
+        truncated=limited or (total is None and len(items) >= per_page),
+        incomplete=incomplete,
     ), total
 
 
@@ -568,45 +696,134 @@ def _cache_key(endpoint, params):
 
 
 _IDENTITY = None
+_IDENTITY_LOGIN = None
 _IDENTITY_FETCHED = False
+_IDENTITY_FETCHED_AT = None
+# Re-resolve the gh identity after this TTL so that a `gh auth switch` in a
+# long-running process (e.g. the MCP server) cannot keep serving a stale
+# identity's cache namespace for its whole lifetime.
+_IDENTITY_TTL_SECONDS = 30.0
+
+_LOGIN_SAFE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?(?:\[bot\])?$")
+
+
+def _user_id(user):
+    """Extract a positive integer GitHub user ID from a user dict, or None."""
+    if not isinstance(user, dict):
+        return None
+    for key in ("databaseId", "id"):
+        uid = user.get(key)
+        if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
+            return uid
+    return None
+
+
+def _parse_me_id(me):
+    """Extract a numeric user ID from an explicit `--me` value without network I/O."""
+    if isinstance(me, bool) or me is None:
+        return None
+    if isinstance(me, int):
+        return me if me > 0 else None
+    if isinstance(me, str):
+        text = me.strip()
+        if text.isascii() and text.isdigit():
+            uid = int(text)
+            return uid if uid > 0 else None
+        return None
+    if isinstance(me, dict):
+        return _user_id(me)
+    return None
+
+
+def resolve_me_id(me):
+    """Resolve `--me` (numeric user ID or GitHub login) to a numeric user ID.
+
+    Numeric IDs resolve directly without API calls. A login matches the
+    memoized authenticated `gh` identity when available (without triggering
+    a new subprocess probe), otherwise looks up `users/<login>`. Unresolvable
+    Unresolvable, bot-suffixed, or unknown logins return None (fail closed:
+    never guess a match on login).
+    """
+    uid = _parse_me_id(me)
+    if uid is not None:
+        return uid
+    if not isinstance(me, str):
+        return None
+    login = me.strip()
+    if not login or ".." in login or not _LOGIN_SAFE_RE.fullmatch(login):
+        return None
+    if _IDENTITY_FETCHED:
+        now = time.monotonic()
+        if _IDENTITY_FETCHED_AT is None or (now - _IDENTITY_FETCHED_AT) < _IDENTITY_TTL_SECONDS:
+            if (
+                _IDENTITY_LOGIN == login.lower()
+                and isinstance(_IDENTITY, int)
+                and not isinstance(_IDENTITY, bool)
+                and _IDENTITY > 0
+            ):
+                return _IDENTITY
+    if login.endswith("[bot]"):
+        return None
+    endpoint = f"users/{login}"
+    _require_safe_endpoint(endpoint)
+    try:
+        data = _require_dict(_call_gh_api(endpoint), endpoint)
+    except NotFoundError:
+        return None
+    return _user_id(data)
 
 
 def _github_identity():
-    """Return the authenticated `gh` login (lowercased), memoized per process.
+    """Return the authenticated `gh` numeric user ID, memoized with a short TTL.
 
-    Cache entries are namespaced by identity so that switching identities
-    (`gh auth switch`, or a shared TAKEN_CACHE_DIR on a shared machine)
-    cannot serve one identity's cached data to another. Returns None when
-    the identity cannot be determined; callers fail closed in that case.
+    Cache entries are namespaced by numeric user ID so that account renames
+    keep cache continuity while switching identities (`gh auth switch`, or a
+    shared TAKEN_CACHE_DIR on a shared machine) cannot serve one identity's
+    cached data to another. Returns None when the numeric ID cannot be
+    determined; callers fail closed in that case.
     """
-    global _IDENTITY, _IDENTITY_FETCHED
+    global _IDENTITY, _IDENTITY_LOGIN, _IDENTITY_FETCHED, _IDENTITY_FETCHED_AT
+    now = time.monotonic()
     if _IDENTITY_FETCHED:
-        return _IDENTITY
+        # A None timestamp (e.g. a seeded/reset state) counts as freshly
+        # resolved; only a real fetch records a timestamp to TTL against.
+        if _IDENTITY_FETCHED_AT is None or (now - _IDENTITY_FETCHED_AT) < _IDENTITY_TTL_SECONDS:
+            return _IDENTITY
     _IDENTITY_FETCHED = True
+    _IDENTITY_FETCHED_AT = now
+    _IDENTITY = None
+    _IDENTITY_LOGIN = None
     try:
         proc = subprocess.run(
-            ["gh", "api", "user", "--jq", ".login"],
+            ["gh", "api", "user"],
             capture_output=True,
             text=True,
             timeout=API_TIMEOUT,
         )
-        login = (proc.stdout or "").strip().lower()
-        _IDENTITY = login if proc.returncode == 0 and login else None
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout)
+            uid = _user_id(data)
+            if uid is not None:
+                _IDENTITY = uid
+                login = (data.get("login") or "").strip().lower()
+                _IDENTITY_LOGIN = login or None
     except Exception:
         _IDENTITY = None
+        _IDENTITY_LOGIN = None
     return _IDENTITY
 
 
 def _namespaced_key(key):
-    """Bind a cache key to the authenticated GitHub identity.
+    """Bind a cache key to the authenticated GitHub numeric user ID.
 
-    Returns None when the identity is unknown; the cache then behaves as a
-    permanent miss (fail closed) rather than risk cross-identity leakage.
+    Returns None when the numeric ID is unknown; the cache then behaves as a
+    permanent miss (fail closed) rather than risk cross-identity leakage or
+    matching legacy login-keyed entries.
     """
     identity = _github_identity()
-    if identity is None:
+    if not isinstance(identity, int) or isinstance(identity, bool) or identity <= 0:
         return None
-    return f"github-user:{identity}|{key}"
+    return f"github-user-id:{identity}|{key}"
 
 
 def _mem_get(key):
@@ -835,6 +1052,28 @@ def clear_cache():
     return removed
 
 
+def _load_cache_file(key):
+    """Read one cache file; None when it is absent, unreadable, or malformed.
+
+    The file is local but not trusted to be well formed: a crash, a full
+    disk, or another writer can leave anything there. Only a JSON object
+    with a "data" key counts as an entry; anything else reads as a miss.
+    """
+    try:
+        with open(_cache_file(key), encoding="utf-8") as fh:
+            entry = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(entry, dict) or "data" not in entry:
+        return None
+    # The ETag goes back out as an If-None-Match header, which must be an
+    # ASCII string: anything else would crash the conditional request.
+    etag = entry.get("etag")
+    if etag is not None and not (isinstance(etag, str) and etag.isascii()):
+        return None
+    return entry
+
+
 def _cache_read(key):
     key = _namespaced_key(key)
     if key is None:
@@ -842,12 +1081,13 @@ def _cache_read(key):
     cached = _mem_get(key)
     if cached is not None:
         return cached
+    entry = _load_cache_file(key)
+    if entry is None:
+        return None
     try:
-        with open(_cache_file(key), encoding="utf-8") as fh:
-            entry = json.load(fh)
         if time.time() - entry["fetched_at"] > CACHE_TTL_SECONDS:
             return None
-    except (OSError, ValueError, KeyError, TypeError):
+    except (KeyError, TypeError, OverflowError):
         return None
     _mem_put(key, entry)
     return entry["data"]
@@ -868,11 +1108,7 @@ def _cache_entry(key):
     with _MEM_LOCK:
         entry = _MEM_CACHE.get(namespaced)
     if entry is None:
-        try:
-            with open(_cache_file(namespaced), encoding="utf-8") as fh:
-                entry = json.load(fh)
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
+        entry = _load_cache_file(namespaced)
     return entry
 
 
@@ -956,6 +1192,7 @@ def _gh_api_attempt(cmd, endpoint):
     Raises TakenError when `gh` is missing or the call times out.
     """
     try:
+        _acquire_call_budget()
         record_api_call(endpoint)
         rest_start = time.perf_counter()
         # S6350 (command argument injection) is a false positive here:
@@ -1041,7 +1278,7 @@ def _gh_api_run(cmd, endpoint, paced):
     record_bytes(len((proc.stdout or "").encode("utf-8")))
     try:
         data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         raise TakenError(f"`gh api {endpoint}` did not return JSON") from None
     return data
 
@@ -1111,6 +1348,19 @@ def gh_api(endpoint, params=None):
     return data
 
 
+_ORIG_GH_API = gh_api
+_UNSET_PARAMS = object()
+
+
+def _call_gh_api(endpoint, params=_UNSET_PARAMS):
+    """Invoke gh_api, enforcing budget/stats even when gh_api is monkeypatched."""
+    if gh_api is _ORIG_GH_API:
+        return gh_api(endpoint) if params is _UNSET_PARAMS else gh_api(endpoint, params)
+    _acquire_call_budget()
+    record_api_call(endpoint)
+    return gh_api(endpoint) if params is _UNSET_PARAMS else gh_api(endpoint, params)
+
+
 def _rest_get(endpoint, params, paced, etag=None):
     """Dispatch one REST GET to the selected transport.
 
@@ -1175,6 +1425,11 @@ def _gh_api_run_httpx(endpoint, params, paced, etag=None):
     is preserved for existing collaborators.
     """
     data, response_etag = _gh_api_run_httpx_impl(endpoint, params, paced, etag)
+    if not isinstance(data, (dict, list)):
+        # A JSON scalar (null, a number, a string) cannot carry an ETag.
+        # Return it as the subprocess path does, so the caller's
+        # _require_dict/_require_list fails closed with a TakenError.
+        return data
     result = _EtaggedList(data) if isinstance(data, list) else _EtaggedData(data)
     result.etag = response_etag
     return result
@@ -1186,8 +1441,11 @@ def _httpx_single_attempt(endpoint, params, etag):
     Transport errors are mapped onto the taken error types here so the
     retry loop in _gh_api_run_httpx_impl stays readable (S3776).
     """
-    try:
+    custom_api_get = transport.api_get is not getattr(transport, "_ORIG_API_GET", None)
+    if custom_api_get:
+        _acquire_call_budget()
         record_api_call(endpoint)
+    try:
         rest_start = time.perf_counter()
         if etag is None:
             status, body, headers = transport.api_get(endpoint, params, API_TIMEOUT)
@@ -1195,6 +1453,9 @@ def _httpx_single_attempt(endpoint, params, etag):
             status, body, headers = transport.api_get(endpoint, params, API_TIMEOUT, etag=etag)
         record_phase("rest", time.perf_counter() - rest_start)
     except transport.TransportAuthError:
+        if custom_api_get:
+            _refund_call_budget()
+            _unrecord_api_call(endpoint)
         raise
     except transport.TransportTimeout:
         raise TakenError(f"`gh api {endpoint}` timed out after {API_TIMEOUT}s") from None
@@ -1234,8 +1495,8 @@ def _gh_api_run_httpx_impl(endpoint, params, paced, etag=None):
             # Conditional revalidation hit: the cached body is still
             # current. Undo the call count for this attempt: a 304 is a
             # real HTTP request but consumes no rate-limit budget.
-            with _API_STATS_LOCK:
-                _API_STATS["calls"][endpoint] -= 1
+            _refund_call_budget()
+            _unrecord_api_call(endpoint)
             raise _NotModified(endpoint)
         if status == 200:
             break
@@ -1243,7 +1504,7 @@ def _gh_api_run_httpx_impl(endpoint, params, paced, etag=None):
     record_bytes(len(body.encode("utf-8")))
     try:
         data = json.loads(body)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         raise TakenError(f"`gh api {endpoint}` did not return JSON") from None
     return data, headers.get("etag")
 
@@ -1348,7 +1609,7 @@ def _paged_list(endpoint, params=None):
     truncated = False
     for page in range(1, max_pages + 1):
         batch = _require_list(
-            gh_api(endpoint, {**(params or {}), "per_page": "100", "page": str(page)}),
+            _call_gh_api(endpoint, {**(params or {}), "per_page": "100", "page": str(page)}),
             endpoint,
         )
         items.extend(batch)
@@ -1375,6 +1636,50 @@ _ISSUE_PAYLOAD_FIELDS = (
 )
 
 
+def _milestone_state(milestone):
+    """The milestone state as "open" or "closed", or None when it is missing.
+
+    REST sends lowercase, GraphQL sends OPEN/CLOSED.
+    """
+    state = milestone.get("state")
+    return state.lower() if isinstance(state, str) and state else None
+
+
+def _milestone_facts(milestone):
+    """Reduce a REST milestone object to its title, due date and state.
+
+    Returns None when the issue has no milestone (the API sends null) or
+    the value is not a milestone object.
+    """
+    if not isinstance(milestone, dict) or not milestone.get("title"):
+        return None
+    return {
+        "title": milestone["title"],
+        "due_on": milestone.get("due_on"),
+        "state": _milestone_state(milestone),
+    }
+
+
+def _issue_facts(number, data):
+    """Build the normalized issue dict from a REST issue or search payload."""
+    assignees = data.get("assignees") or []
+    user = data.get("user") or {}
+    return {
+        "number": number,
+        "state": data.get("state"),
+        "title": data.get("title"),
+        "labels": [label["name"] for label in (data.get("labels") or [])],
+        "assignees": [assignee["login"] for assignee in assignees],
+        "assignee_ids": [uid for uid in (_user_id(a) for a in assignees) if uid is not None],
+        "comment_count": data.get("comments", 0),
+        "author": user.get("login"),
+        "author_id": _user_id(user),
+        "url": data.get("html_url"),
+        "created_at": data.get("created_at"),
+        "milestone": _milestone_facts(data.get("milestone")),
+    }
+
+
 def _issue_facts_from_payload(payload, number):
     """Build check_issue()'s facts dict from a search/issues item.
 
@@ -1387,17 +1692,7 @@ def _issue_facts_from_payload(payload, number):
     try:
         if any(payload.get(field) is None for field in _ISSUE_PAYLOAD_FIELDS):
             return None
-        return {
-            "number": number,
-            "state": payload["state"],
-            "title": payload["title"],
-            "labels": [label["name"] for label in payload["labels"]],
-            "assignees": [user["login"] for user in payload["assignees"]],
-            "comment_count": payload["comments"],
-            "author": (payload["user"] or {}).get("login"),
-            "url": payload["html_url"],
-            "created_at": payload["created_at"],
-        }
+        return _issue_facts(number, payload)
     except (KeyError, TypeError, AttributeError):
         # Malformed payload: not evidence of anything. The caller falls
         # back to the plain GET.
@@ -1418,20 +1713,10 @@ def check_issue(owner, repo, number, payload=None):
         if facts is not None:
             return facts
     endpoint = f"repos/{owner}/{repo}/issues/{number}"
-    data = _require_dict(gh_api(endpoint), endpoint)
+    data = _require_dict(_call_gh_api(endpoint), endpoint)
     if "pull_request" in data:
         raise TakenError(f"{owner}/{repo}#{number} is a pull request, not an issue")
-    return {
-        "number": number,
-        "state": data.get("state"),
-        "title": data.get("title"),
-        "labels": [label["name"] for label in (data.get("labels") or [])],
-        "assignees": [user["login"] for user in (data.get("assignees") or [])],
-        "comment_count": data.get("comments", 0),
-        "author": (data.get("user") or {}).get("login"),
-        "url": data.get("html_url"),
-        "created_at": data.get("created_at"),
-    }
+    return _issue_facts(number, data)
 
 
 def _timeline_event_pr(event, seen):
@@ -1458,14 +1743,16 @@ def _timeline_event_pr(event, seen):
 def _timeline_pr_info(pr_owner, pr_repo, pr_number):
     """Fetch a linked PR and build its info dict."""
     endpoint = f"repos/{pr_owner}/{pr_repo}/pulls/{pr_number}"
-    pr = _require_dict(gh_api(endpoint), endpoint)
+    pr = _require_dict(_call_gh_api(endpoint), endpoint)
     updated_at = pr.get("updated_at")
+    user = pr.get("user") or {}
     pr_info = {
         "number": int(pr_number),
         "title": pr.get("title"),
         "state": pr.get("state"),
         "merged": bool(pr.get("merged_at")),
-        "author": (pr.get("user") or {}).get("login"),
+        "author": user.get("login"),
+        "author_id": _user_id(user),
         "url": pr.get("html_url"),
         "updated_at": updated_at,
         "idle_days": days_since(updated_at),
@@ -1507,7 +1794,7 @@ def _iter_timeline_pr_infos(parsed_prs):
     workers = min(len(parsed_prs), budget.current().batch_workers)
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_timeline_pr_info, *p) for p in parsed_prs]
+            futures = [submit_with_context(pool, _timeline_pr_info, *p) for p in parsed_prs]
             for future in futures:
                 yield future.result()
     else:
@@ -1543,7 +1830,7 @@ def check_timeline(owner, repo, number, pr_idle_days=None):
     truncated = False
     for page in range(1, max_pages + 1):
         batch = _require_list(
-            gh_api(endpoint, {"per_page": "100", "page": str(page)}),
+            _call_gh_api(endpoint, {"per_page": "100", "page": str(page)}),
             endpoint,
         )
         parsed_prs = _parse_timeline_prs(batch, seen)
@@ -1565,29 +1852,33 @@ def check_timeline(owner, repo, number, pr_idle_days=None):
 
 
 def _latest_activity_by_author(comments):
-    """Map each comment author (lowercased login) to (timestamp, display name).
+    """Map each comment author's numeric user ID to (timestamp, display name).
 
     Scans ALL comments: the silence clock resets on any claimant activity,
-    not just claimant-language comments.
+    not just claimant-language comments. Comments without a numeric user ID
+    are unresolvable and never grouped by login.
     """
     latest_activity = {}
     for comment in comments:
-        author = (comment.get("user") or {}).get("login", "") or ""
-        if not author:
+        user = comment.get("user") or {}
+        uid = _user_id(user)
+        if uid is None:
             continue
+        author = user.get("login", "") or ""
         ts = _parse_ts(comment.get("created_at"))
         if ts is None:
             continue
-        key = author.lower()
-        if key not in latest_activity or ts > latest_activity[key][0]:
-            latest_activity[key] = (ts, author)
+        if uid not in latest_activity or ts > latest_activity[uid][0]:
+            latest_activity[uid] = (ts, author)
     return latest_activity
 
 
-def _claimant_hit(comment, me_lower, now, latest_activity):
+def _claimant_hit(comment, me_id, now, latest_activity):
     """Build the hit dict for one comment, or None when it is not a hit."""
-    author = (comment.get("user") or {}).get("login", "")
-    if me_lower and author.lower() == me_lower:
+    user = comment.get("user") or {}
+    author = user.get("login", "")
+    author_id = _user_id(user)
+    if me_id is not None and author_id == me_id:
         return None
     body = comment.get("body") or ""
     lowered = body.lower()
@@ -1597,13 +1888,14 @@ def _claimant_hit(comment, me_lower, now, latest_activity):
     snippet = " ".join(body.split())
     created_at = comment.get("created_at") or ""
     age_days = days_since(created_at, now)
-    latest = latest_activity.get(author.lower())
+    latest = latest_activity.get(author_id) if author_id is not None else None
     if latest is None:
         since_activity = None
     else:
         since_activity = max(0, (now - latest[0]).days)
     return {
         "author": author,
+        "author_id": author_id,
         "date": created_at[:10],
         "pattern": matched,
         "snippet": snippet[:160],
@@ -1615,7 +1907,7 @@ def _claimant_hit(comment, me_lower, now, latest_activity):
 
 
 def find_claimant_hits(comments, me=None, now=None):
-    """Scan comment bodies for claimant language, skipping the given login.
+    """Scan comment bodies for claimant language, skipping the given user ID.
 
     Each hit carries its age in days plus the days since the claimant's
     latest comment of any kind on the issue, so the silence-window rule in
@@ -1629,9 +1921,9 @@ def find_claimant_hits(comments, me=None, now=None):
     # resets on any claimant activity, not just claimant-language comments.
     latest_activity = _latest_activity_by_author(comments)
     hits = []
-    me_lower = (me or "").lower()
+    me_id = _parse_me_id(me)
     for comment in comments:
-        hit = _claimant_hit(comment, me_lower, now, latest_activity)
+        hit = _claimant_hit(comment, me_id, now, latest_activity)
         if hit is not None:
             hits.append(hit)
     return hits
@@ -1656,7 +1948,8 @@ def check_claimants(owner, repo, number, me=None):
     been missed. Callers that only need hits ignore the middle element.
     """
     comments, truncated = fetch_comments(owner, repo, number)
-    hits = find_claimant_hits(comments, me=me)
+    me_id = resolve_me_id(me) if (me is not None and comments) else None
+    hits = find_claimant_hits(comments, me=me_id)
     return hits, comments, truncated
 
 
@@ -1731,10 +2024,11 @@ def classify_policy(text):
 
 def check_ai_policy(owner, repo):
     """Look for an AI contribution policy in CONTRIBUTING files."""
+    last_source = None
     for path in CONTRIBUTING_PATHS:
         endpoint = f"repos/{owner}/{repo}/contents/{path}"
         try:
-            data = gh_api(endpoint)
+            data = _call_gh_api(endpoint)
         except NotFoundError:
             continue
         # A path that exists but is unreadable is a real failure, not "no policy".
@@ -1745,8 +2039,10 @@ def check_ai_policy(owner, repo):
             raise TakenError(f"could not decode {path}: {exc}") from exc
         text = raw.decode("utf-8", errors="replace")
         verdict, snippet = classify_policy(text)
-        return {"verdict": verdict, "snippet": snippet, "source": path}
-    return {"verdict": "none-found", "snippet": "", "source": None}
+        if verdict != "none-found":
+            return {"verdict": verdict, "snippet": snippet, "source": path}
+        last_source = path
+    return {"verdict": "none-found", "snippet": "", "source": last_source}
 
 
 class IssueListing(list):
@@ -1789,7 +2085,7 @@ def list_open_issues(owner, repo, limit=20, label=None):
     page = 1
     while len(found) < limit:
         params["page"] = str(page)
-        items = _require_list(gh_api(endpoint, params), endpoint)
+        items = _require_list(_call_gh_api(endpoint, params), endpoint)
         if not items:
             break
         issues = [item for item in items if "pull_request" not in item]
@@ -1808,17 +2104,24 @@ def list_open_issues(owner, repo, limit=20, label=None):
 def _commit_author_key(commit):
     """Normalized author key for one commit dict, or None when unusable.
 
-    Bots are excluded. Prefers the GitHub login; falls back to the commit
-    email when the commit has no linked GitHub user.
+    Bots are excluded. Keys linked GitHub users on numeric user ID; falls
+    back to the commit email when the commit has no linked GitHub user.
+    Linked user dicts holding a login without a numeric ID are treated as
+    unresolvable rather than keyed by login.
     """
-    login = (commit.get("author") or {}).get("login") or ""
-    if login:
+    author = commit.get("author")
+    if isinstance(author, dict):
+        login = author.get("login") or ""
         if login.endswith("[bot]"):
             return None
-        return login.lower()
+        uid = _user_id(author)
+        if uid is not None:
+            return ("id", uid)
+        if login:
+            return None
     email = ((commit.get("commit") or {}).get("author") or {}).get("email") or ""
     if email:
-        return email.lower()
+        return ("email", email.lower())
     return None
 
 
@@ -1836,7 +2139,7 @@ def count_recent_contributors(owner, repo, days=CONTRIBUTORS_WINDOW_DAYS):
     commits_pages = budget.effective_cap(_REPO_COMMITS_PAGES, "repo_commits_pages")
     for page in range(1, commits_pages + 1):
         commits = _require_list(
-            gh_api(endpoint, {"since": since, "per_page": "100", "page": str(page)}),
+            _call_gh_api(endpoint, {"since": since, "per_page": "100", "page": str(page)}),
             endpoint,
         )
         if not commits:
@@ -1853,7 +2156,7 @@ def count_recent_contributors(owner, repo, days=CONTRIBUTORS_WINDOW_DAYS):
 def _repo_push_info(owner, repo, window_days=HEALTH_WINDOW_DAYS):
     """Fetch the repo record; return (pushed_at, pushed_recently)."""
     endpoint = f"repos/{owner}/{repo}"
-    data = _require_dict(gh_api(endpoint), endpoint)
+    data = _require_dict(_call_gh_api(endpoint), endpoint)
     pushed_at = data.get("pushed_at") or ""
     pushed_recently = False
     if pushed_at:
@@ -1902,7 +2205,7 @@ def _repo_recent_merges(owner, repo, cutoff, pulls_pages):
     for page in range(1, pulls_pages + 1):
         pulls_endpoint = f"repos/{owner}/{repo}/pulls"
         prs = _require_list(
-            gh_api(
+            _call_gh_api(
                 pulls_endpoint,
                 {
                     "state": "closed",
@@ -1937,9 +2240,11 @@ def check_repo_health(owner, repo, window_days=HEALTH_WINDOW_DAYS):
     workers = min(3, budget.current().batch_workers)
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            push_future = pool.submit(_repo_push_info, owner, repo, window_days)
-            merges_future = pool.submit(_repo_recent_merges, owner, repo, cutoff, pulls_pages)
-            contributors_future = pool.submit(count_recent_contributors, owner, repo)
+            push_future = submit_with_context(pool, _repo_push_info, owner, repo, window_days)
+            merges_future = submit_with_context(
+                pool, _repo_recent_merges, owner, repo, cutoff, pulls_pages
+            )
+            contributors_future = submit_with_context(pool, count_recent_contributors, owner, repo)
             pushed_at, pushed_recently = push_future.result()
             recent_merges = merges_future.result()
             contributors = contributors_future.result()
@@ -1954,6 +2259,131 @@ def check_repo_health(owner, repo, window_days=HEALTH_WINDOW_DAYS):
         "contributors": contributors,
         "contributors_window_days": CONTRIBUTORS_WINDOW_DAYS,
     }
+
+
+def _base_findings(owner, repo, number, issue, thresholds=None):
+    """Build the normalized findings dict with neutral placeholders for unrun stages."""
+    return {
+        "target": f"{owner}/{repo}#{number}",
+        "issue": issue,
+        "linked_prs": [],
+        "claimants": [],
+        # Stale-claim decay settings (issue #83). decide() reads them here
+        # so the early-stop checks below weaken signals exactly like the
+        # final verdict does.
+        "thresholds": thresholds or default_thresholds(),
+        # Neutral placeholders for stages not yet fetched: decide() reads
+        # "not-checked" / a skipped-healthy repo as no signal either way.
+        # recent_merges is 0 (not 1) so welcoming_signals() stays silent;
+        # pushed_recently=True keeps decide() neutral on its own.
+        "ai_policy": {
+            "verdict": "not-checked",
+            "snippet": "",
+            "source": None,
+        },
+        "repo_health": {
+            "pushed_at": None,
+            "pushed_recently": True,
+            "recent_merges": 0,
+            "contributors": 0,
+            "contributors_window_days": CONTRIBUTORS_WINDOW_DAYS,
+            "skipped": True,
+        },
+        # Which evidence scans stopped early at the page cap. decide() uses
+        # this to avoid a silent GO on incomplete evidence. The REST issue
+        # payload carries every label, so "labels" is always False here;
+        # the key exists for shape parity with the GraphQL findings.
+        "scan_truncated": {
+            "timeline": False,
+            "comments": False,
+            "labels": False,
+        },
+        # Stages never fetched because decide() already reported TAKEN.
+        # format_human() renders these as "not checked" so a skipped stage
+        # is never presented as an observed fact.
+        "stages_skipped": ["timeline", "claimants", "ai_policy", "repo_health"],
+    }
+
+
+def _get_repo_ai_policy(owner, repo, repo_memo=None):
+    if repo_memo is None:
+        return check_ai_policy(owner, repo)
+    return repo_memo.get(("ai_policy", owner, repo), lambda: check_ai_policy(owner, repo))
+
+
+def _get_repo_health(owner, repo, repo_memo=None):
+    if repo_memo is None:
+        return check_repo_health(owner, repo)
+    return repo_memo.get(("repo_health", owner, repo), lambda: check_repo_health(owner, repo))
+
+
+def _early_stop_hit(findings, stop_on_caution):
+    verdict = decide(findings)[0]
+    return verdict != GO if stop_on_caution else verdict == TAKEN
+
+
+def _run_issue_and_timeline(
+    owner, repo, number, payload=None, thresholds=None, stop_on_caution=False
+):
+    """Run issue + timeline stages, stopping early when decisive."""
+    issue = check_issue(owner, repo, number, payload=payload)
+    findings = _base_findings(owner, repo, number, issue, thresholds)
+    if _early_stop_hit(findings, stop_on_caution):
+        return findings, True
+    linked_prs, timeline_truncated = check_timeline(
+        owner,
+        repo,
+        number,
+        pr_idle_days=findings["thresholds"].get("pr_idle_days", DEFAULT_PR_IDLE_DAYS),
+    )
+    findings["linked_prs"] = linked_prs
+    findings["scan_truncated"]["timeline"] = timeline_truncated
+    findings["stages_skipped"] = ["claimants", "ai_policy", "repo_health"]
+    if _early_stop_hit(findings, stop_on_caution):
+        return findings, True
+    return findings, False
+
+
+def run_phase1_checks(owner, repo, number, me=None, payload=None, thresholds=None):
+    """Phase 1 for discover: issue, timeline, and claimant checks only.
+
+    Stops early as soon as the issue is not GO (TAKEN or CAUTION), leaving
+    the expensive repo-level checks (ai_policy, repo_health) unfetched
+    until phase 2 runs on survivors.
+    """
+    findings, stopped = _run_issue_and_timeline(
+        owner,
+        repo,
+        number,
+        payload=payload,
+        thresholds=thresholds,
+        stop_on_caution=True,
+    )
+    if stopped:
+        return findings, None, False
+    claimants, claim_comments, comments_truncated = check_claimants(owner, repo, number, me=me)
+    findings["claimants"] = claimants
+    findings["scan_truncated"]["comments"] = comments_truncated
+    findings["stages_skipped"] = ["ai_policy", "repo_health"]
+    return findings, claim_comments, comments_truncated
+
+
+def complete_repo_stages(findings, owner, repo, repo_memo=None):
+    """Phase 2 for discover: fetch ai_policy and repo_health for phase-1 survivors."""
+    workers = min(2, budget.current().batch_workers)
+    if workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            policy_future = submit_with_context(pool, _get_repo_ai_policy, owner, repo, repo_memo)
+            health_future = submit_with_context(pool, _get_repo_health, owner, repo, repo_memo)
+            ai_policy = policy_future.result()
+            repo_health = health_future.result()
+    else:
+        ai_policy = _get_repo_ai_policy(owner, repo, repo_memo)
+        repo_health = _get_repo_health(owner, repo, repo_memo)
+    findings["ai_policy"] = ai_policy
+    findings["repo_health"] = repo_health
+    findings["stages_skipped"] = []
+    return findings
 
 
 def run_checks(
@@ -2003,59 +2433,15 @@ def run_checks(
     TAKEN. Every TAKEN-capable signal (issue state/assignees, then linked
     PRs) is fully fetched before its decide() check runs (issue #125).
     """
-    issue = check_issue(owner, repo, number, payload=payload)
-    findings = {
-        "target": f"{owner}/{repo}#{number}",
-        "issue": issue,
-        "linked_prs": [],
-        "claimants": [],
-        # Stale-claim decay settings (issue #83). decide() reads them here
-        # so the early-stop checks below weaken signals exactly like the
-        # final verdict does.
-        "thresholds": thresholds or default_thresholds(),
-        # Neutral placeholders for stages not yet fetched: decide() reads
-        # "not-checked" / a skipped-healthy repo as no signal either way.
-        # recent_merges is 0 (not 1) so welcoming_signals() stays silent;
-        # pushed_recently=True keeps decide() neutral on its own.
-        "ai_policy": {
-            "verdict": "not-checked",
-            "snippet": "",
-            "source": None,
-        },
-        "repo_health": {
-            "pushed_at": None,
-            "pushed_recently": True,
-            "recent_merges": 0,
-            "contributors": 0,
-            "contributors_window_days": CONTRIBUTORS_WINDOW_DAYS,
-            "skipped": True,
-        },
-        # Which evidence scans stopped early at the page cap. decide() uses
-        # this to avoid a silent GO on incomplete evidence. The REST issue
-        # payload carries every label, so "labels" is always False here;
-        # the key exists for shape parity with the GraphQL findings.
-        "scan_truncated": {
-            "timeline": False,
-            "comments": False,
-            "labels": False,
-        },
-        # Stages never fetched because decide() already reported TAKEN.
-        # format_human() renders these as "not checked" so a skipped stage
-        # is never presented as an observed fact.
-        "stages_skipped": ["timeline", "claimants", "ai_policy", "repo_health"],
-    }
-    if decide(findings)[0] == TAKEN:
-        return _finish(findings, include_comments)
-    linked_prs, timeline_truncated = check_timeline(
+    findings, stopped = _run_issue_and_timeline(
         owner,
         repo,
         number,
-        pr_idle_days=findings["thresholds"].get("pr_idle_days", DEFAULT_PR_IDLE_DAYS),
+        payload=payload,
+        thresholds=thresholds,
+        stop_on_caution=False,
     )
-    findings["linked_prs"] = linked_prs
-    findings["scan_truncated"]["timeline"] = timeline_truncated
-    findings["stages_skipped"] = ["claimants", "ai_policy", "repo_health"]
-    if decide(findings)[0] == TAKEN:
+    if stopped:
         return _finish(findings, include_comments)
 
     # The tail stages are provably independent: no decide() runs between
@@ -2067,30 +2453,22 @@ def run_checks(
     #
     # Repo-level stages go through the per-run memo when one is supplied:
     # one fetch per repo instead of one per candidate.
-    def _get_policy():
-        if repo_memo is None:
-            return check_ai_policy(owner, repo)
-        return repo_memo.get(("ai_policy", owner, repo), lambda: check_ai_policy(owner, repo))
-
-    def _get_health():
-        if repo_memo is None:
-            return check_repo_health(owner, repo)
-        return repo_memo.get(("repo_health", owner, repo), lambda: check_repo_health(owner, repo))
-
     claim_comments = None
     workers = min(3, budget.current().batch_workers)
     if workers > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            claimants_future = pool.submit(check_claimants, owner, repo, number, me=me)
-            policy_future = pool.submit(_get_policy)
-            health_future = pool.submit(_get_health)
+            claimants_future = submit_with_context(
+                pool, check_claimants, owner, repo, number, me=me
+            )
+            policy_future = submit_with_context(pool, _get_repo_ai_policy, owner, repo, repo_memo)
+            health_future = submit_with_context(pool, _get_repo_health, owner, repo, repo_memo)
             claimants, claim_comments, comments_truncated = claimants_future.result()
             ai_policy = policy_future.result()
             repo_health = health_future.result()
     else:
         claimants, claim_comments, comments_truncated = check_claimants(owner, repo, number, me=me)
-        ai_policy = _get_policy()
-        repo_health = _get_health()
+        ai_policy = _get_repo_ai_policy(owner, repo, repo_memo)
+        repo_health = _get_repo_health(owner, repo, repo_memo)
     findings["claimants"] = claimants
     findings["scan_truncated"]["comments"] = comments_truncated
     findings["ai_policy"] = ai_policy

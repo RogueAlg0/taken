@@ -151,8 +151,43 @@ signal no aggregator filters on: maintainer responsiveness.
       6  octocat/hello-world#42  maintainer replied; updated 1d ago; repo pushed 0d ago
       4  octocat/other-repo#7    updated 3d ago; repo pushed 2d ago
 
-Each line explains its own score. Candidates are verified in parallel
-(8 workers by default; `--jobs N` tunes it).
+For discovery, `--label` and `--language` reject empty values and values with leading or
+trailing whitespace. Spaces inside values, such as `good first issue`, are allowed.
+
+Each line explains its own score. An open milestone on the issue adds one
+point (`milestoned: v1.0`); a closed one scores nothing and shows as
+`(closed)`. Candidates are verified in parallel (8 workers by default;
+`--jobs N` tunes it).
+
+To stay inside one domain, add `--topic` with a GitHub topic:
+
+    taken --discover --topic game --label "good first issue"
+
+GitHub's issue search ignores `topic:`, so discover first searches
+repositories carrying the topic (with `--language` when given), keeps 20, then
+searches their issues. Without `--label`, or with `good first issue` or
+`help wanted`, only repos with open issues under that label count, the ones
+with the most open `help wanted` issues first; with any other label, the most
+starred repos come first. That is one repository search plus two issue
+searches, paced like every other search. The topic is matched in lowercase,
+like GitHub does.
+
+For logged-in users (`gh auth login`), `--pool N` widens the candidate pool
+beyond the default 80 (paginating search results when `N > 100`, capped at
+GitHub's 1,000-result search ceiling with a warning), `--labels` takes
+comma-separated labels OR'd in the search query, `--stop-after N` stops once
+`N` GO candidates are ranked, and `--budget-calls N` enforces a hard API call
+cap (continuing zero-cost cached candidates and returning partial ranked results
+when reached). Logged-in runs also use two-phase verification in both GraphQL
+and `--rest` modes (checking issue, labels, linked PRs, and claimants before
+repo health and AI policy), while anonymous callers keep the 40-candidate cap
+and single-phase behavior. Every run reports verified count, API calls spent
+(matching `budget_line()`), and GO count to stderr.
+
+Before verifying, discover checks your rate limit. When the pool may need more
+calls than you have left, it prints a warning to stderr with the estimate, the
+calls left and the reset time, then runs anyway: the estimate is an upper
+bound, and early stop usually spends less.
 
 ## MCP server
 

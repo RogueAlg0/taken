@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
       - name: Run ruff check
@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Build wheel
         run: uv build
       - name: Install wheel into a fresh venv
@@ -67,7 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: REUSE lint
         run: uvx reuse lint
 
@@ -77,7 +77,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Check vendored docs copies match taken/
         run: |
           fail=0
@@ -114,7 +114,7 @@ jobs:
               sys.exit(1)
           if f"taken {pkg} (Pyodide" not in shim:
               print(f"::error::docs/console/py/webshim.py version string does not match pyproject.toml ({pkg})")
-              print("Update the hardcoded version in the 'taken --version' branch of run_command().")
+              print("Update the hardcoded version in the 'taken --version' branch of _plan().")
               sys.exit(1)
           print(f"webshim version matches pyproject ({pkg})")
           EOF
@@ -129,4 +129,16 @@ jobs:
               print("Keep all version strings in sync: pyproject.toml, npm/package.json, docs/console/py/webshim.py.")
               sys.exit(1)
           print(f"npm/package.json version matches pyproject ({pkg})")
+          EOF
+      - name: Check CITATION.cff version matches pyproject version
+        run: |
+          python3 - <<'EOF'
+          import re, sys
+          pkg = re.search(r'^version = "(.*)"', open('pyproject.toml').read(), re.M).group(1)
+          cff = re.search(r'^version:\s*(\S+)', open('CITATION.cff').read(), re.M).group(1).strip("\"'")
+          if cff != pkg:
+              print(f"::error::CITATION.cff version ({cff}) does not match pyproject.toml ({pkg})")
+              print("Keep all version strings in sync: pyproject.toml, npm/package.json, docs/console/py/webshim.py, CITATION.cff.")
+              sys.exit(1)
+          print(f"CITATION.cff version matches pyproject ({pkg})")
           EOF

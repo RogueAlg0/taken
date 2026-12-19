@@ -165,3 +165,23 @@ def test_webshim_score_candidate_clamps_future_timestamps(webshim):
     points, why = webshim._score_candidate(findings, future, False)
     assert points == 3
     assert why == ["updated 0d ago", "repo pushed 0d ago"]
+
+
+def test_webshim_scores_open_milestone_like_the_engine(webshim):
+    findings = {"repo_health": {"pushed_at": ""}}
+    open_ms = {"title": "v1.0", "due_on": None, "state": "open"}
+    closed_ms = {"title": "v0.9", "due_on": None, "state": "closed"}
+    assert webshim._score_candidate(findings, "", False, open_ms) == (1, ["milestoned: v1.0"])
+    assert webshim._score_candidate(findings, "", False, closed_ms) == (0, ["passed verification"])
+    assert webshim._score_candidate(findings, "", False, None) == (0, ["passed verification"])
+
+
+def test_webshim_discover_ranks_open_milestone_first(monkeypatch, webshim):
+    # Same score otherwise; #8's search item carries an open milestone.
+    milestoned = dict(search_item(8), milestone={"title": "v1.0", "due_on": None, "state": "open"})
+    stub_network(monkeypatch, webshim, {"good first issue": [search_item(7), milestoned]})
+    out = discover(webshim, label="good first issue")
+    lines = [line for line in out.splitlines() if "octo/repo#" in line]
+    assert "octo/repo#8" in lines[0]
+    assert "milestoned: v1.0" in lines[0]
+    assert "octo/repo#7" in lines[1]

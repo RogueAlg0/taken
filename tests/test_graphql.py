@@ -20,15 +20,15 @@ def _issue_node(**over):
         "title": "Some issue",
         "url": "https://github.com/o/r/issues/1",
         "createdAt": "2026-09-01T00:00:00Z",
-        "author": {"login": "someone"},
-        "assignees": {"nodes": [{"login": "dev"}]},
+        "author": {"login": "someone", "databaseId": 1},
+        "assignees": {"nodes": [{"login": "dev", "databaseId": 2}]},
         "labels": {"nodes": [{"name": "good first issue"}]},
         "comments": {
             "totalCount": 1,
             "pageInfo": {"hasNextPage": False, "endCursor": None},
             "nodes": [
                 {
-                    "author": {"login": "volunteer"},
+                    "author": {"login": "volunteer", "databaseId": 3},
                     "body": "I would like to work on this",
                     "createdAt": "2026-09-02T00:00:00Z",
                     "url": "https://github.com/o/r/issues/1#c1",
@@ -47,7 +47,7 @@ def _issue_node(**over):
                         "state": "OPEN",
                         "mergedAt": None,
                         "url": "https://github.com/o/r/pull/7",
-                        "author": {"login": "dev"},
+                        "author": {"login": "dev", "databaseId": 2},
                         "repository": {"nameWithOwner": "o/r"},
                     },
                 }
@@ -75,8 +75,8 @@ def _repo_node(**over):
                 "history": {
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                     "nodes": [
-                        {"author": {"user": {"login": "dev"}, "email": "d@x"}},
-                        {"author": {"user": {"login": "dev"}, "email": "d@x"}},
+                        {"author": {"user": {"login": "dev", "databaseId": 2}, "email": "d@x"}},
+                        {"author": {"user": {"login": "dev", "databaseId": 2}, "email": "d@x"}},
                         {"author": {"user": None, "email": "anon@x"}},
                     ],
                 }
@@ -202,6 +202,31 @@ def test_raise_for_errors_rate_limited():
         )
 
 
+@pytest.mark.parametrize("payload", [None, [], 42, "unexpected"])
+def test_raise_for_errors_non_object_payload_fails_closed(payload):
+    # Issue #468: a non-object payload raised AttributeError on .get().
+    with pytest.raises(checks.TakenError, match="unexpected response"):
+        graphql._raise_for_errors(payload, "x")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"errors": [1]},
+        {"errors": True},
+        {"errors": "boom"},
+        {"errors": [{"type": 4999}]},
+        {"errors": [{"message": ["RATE_LIMITED"]}]},
+    ],
+)
+def test_raise_for_errors_malformed_entries_fail_closed(payload):
+    # Issue #468, found by fuzz/graphql_response_fuzzer.py: malformed
+    # entries raised AttributeError/TypeError instead of failing closed.
+    with pytest.raises(checks.TakenError, match="UNKNOWN") as excinfo:
+        graphql._raise_for_errors(payload, "x")
+    assert not isinstance(excinfo.value, checks.RateLimitError)
+
+
 # --- subprocess transport (path B) -----------------------------------------
 
 
@@ -229,6 +254,27 @@ def test_graphql_via_gh_errors_fail_closed():
     with mock.patch.object(subprocess, "run", return_value=_run_result(json.dumps(bad))):
         with pytest.raises(checks.TakenError):
             graphql.graphql_via_gh("query Q { x }", {})
+
+
+@pytest.mark.parametrize("stdout", ["null", "[]", "42"])
+def test_graphql_via_gh_non_object_payload_fails_closed(stdout):
+    with mock.patch.object(subprocess, "run", return_value=_run_result(stdout)):
+        with pytest.raises(checks.TakenError):
+            graphql.graphql_via_gh("query Q { x }", {})
+
+
+def test_graphql_cached_non_object_data_is_a_miss(monkeypatch, tmp_path):
+    # Issue #468: a cache file holding a payload whose `data` is not an
+    # object was served as a hit and crashed the caller; now it refetches.
+    monkeypatch.setenv("TAKEN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(checks, "_CACHE_ENABLED", True)
+    monkeypatch.setattr(checks, "_github_identity", lambda: 1)
+    checks._cache_write(graphql._cache_key_for("query Q { x }", {}), {"data": [1]})
+    checks._MEM_CACHE.clear()
+    payload = _payload()
+    with mock.patch.object(subprocess, "run", return_value=_run_result(json.dumps(payload))) as run:
+        assert graphql.graphql_via_gh("query Q { x }", {}) == payload
+    assert run.call_count == 1
 
 
 def test_graphql_via_gh_rate_limited_retries_then_raises():
@@ -341,6 +387,20 @@ def test_persistent_session_429_becomes_rate_limit_error():
             sess.query("query Q { x }", {})
 
 
+@pytest.mark.parametrize("raw", [b'{"data": "\xff\xfe"}', b"null", b"[]"])
+def test_persistent_session_bad_body_fails_closed(raw):
+    # Issue #468: bytes that are not UTF-8 raised UnicodeDecodeError, and a
+    # non-object body raised AttributeError, instead of a TakenError.
+    class _ConnBad(_FakeConn):
+        def getresponse(self):
+            return _FakeResponse(200, raw)
+
+    with mock.patch.object(http.client, "HTTPSConnection", _ConnBad):
+        sess = graphql.PersistentGraphQLSession(token_provider=lambda: "t")
+        with pytest.raises(checks.TakenError):
+            sess.query("query Q { x }", {})
+
+
 def test_persistent_session_dropped_connection_retries_once():
     """A proxy-closed idle connection reconnects and the query is retried."""
     _FakeConn.instances.clear()
@@ -408,21 +468,54 @@ def test_findings_shape_matches_rest_contract(monkeypatch):
         "title",
         "labels",
         "assignees",
+        "assignee_ids",
         "comment_count",
         "author",
+        "author_id",
         "url",
         "created_at",
+        "milestone",
     }
     assert findings["issue"]["state"] == "open"
     assert findings["issue"]["assignees"] == ["dev"]
+    assert findings["issue"]["assignee_ids"] == [2]
+    assert findings["issue"]["author"] == "someone"
+    assert findings["issue"]["author_id"] == 1
     assert findings["issue"]["labels"] == ["good first issue"]
     assert findings["linked_prs"][0]["number"] == 7
+    assert findings["linked_prs"][0]["author_id"] == 2
     assert findings["linked_prs"][0]["state"] == "open"
     assert findings["claimants"][0]["author"] == "volunteer"
+    assert findings["claimants"][0]["author_id"] == 3
     assert findings["ai_policy"]["verdict"] == "ban"
     assert findings["ai_policy"]["source"] == "CONTRIBUTING.md"
     assert findings["repo_health"]["recent_merges"] == 1
     assert findings["repo_health"]["contributors"] == 2  # dev + anon@x
+
+
+@pytest.mark.parametrize("updated", ["recent", "malformed", None, "old"])
+def test_merge_pagination_uses_update_time(updated):
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(days=40)).isoformat()
+    recent = (now - timedelta(days=2)).isoformat()
+    updated_at = {"recent": (now - timedelta(days=1)).isoformat(), "old": old}.get(updated, updated)
+    first = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "next"},
+        "nodes": [{"mergedAt": old, "updatedAt": updated_at}] * 50,
+    }
+    second = {
+        "pageInfo": {"hasNextPage": False},
+        "nodes": [{"mergedAt": recent, "updatedAt": recent}],
+    }
+    fetch = mock.Mock(return_value=_payload(_repo_node(mergedPRs=second)))
+    result = graphql._paginate_merged_prs(_repo_node(mergedPRs=first), fetch, {})
+    cutoff = now - timedelta(days=checks.HEALTH_WINDOW_DAYS)
+    if updated == "old":
+        fetch.assert_not_called()
+        assert graphql._count_recent_merges(result, cutoff) == 0
+    else:
+        fetch.assert_called_once_with(graphql.ISSUE_QUERY, {"prsAfter": "next"})
+        assert graphql._count_recent_merges(result, cutoff) == 1
 
 
 def test_verdict_matches_rest_findings(monkeypatch):
@@ -478,6 +571,43 @@ def test_verdict_matches_rest_findings(monkeypatch):
     assert decide(findings) == decide(rest_findings)
 
 
+def test_map_ai_policy_scans_past_policy_free_first_file():
+    repo = {
+        "ai1": {"text": "Be kind. Write tests."},
+        "ai2": {"text": "We do not accept AI-generated contributions."},
+        "ai3": None,
+        "ai4": None,
+    }
+    result = graphql._map_ai_policy(repo)
+    assert result["verdict"] == "ban"
+    assert result["source"] == ".github/CONTRIBUTING.md"
+    assert result["snippet"]
+
+
+def test_map_ai_policy_first_policy_in_search_order_wins():
+    repo = {
+        "ai1": {"text": "We do not accept AI-generated contributions."},
+        "ai2": {"text": "All AI-assisted changes must include an Assisted-by trailer."},
+        "ai3": None,
+        "ai4": None,
+    }
+    result = graphql._map_ai_policy(repo)
+    assert result["verdict"] == "ban"
+    assert result["source"] == "CONTRIBUTING.md"
+
+
+def test_map_ai_policy_no_policy_anywhere_still_none_found():
+    repo = {
+        "ai1": {"text": "Be kind. Write tests."},
+        "ai2": None,
+        "ai3": None,
+        "ai4": None,
+    }
+    result = graphql._map_ai_policy(repo)
+    assert result["verdict"] == "none-found"
+    assert result["source"] == "CONTRIBUTING.md"
+
+
 def test_merged_pr_state_normalizes_to_closed(monkeypatch):
     """GraphQL MERGED enum maps to REST's state "closed" + merged flag."""
     repo = _repo_node()
@@ -520,7 +650,7 @@ def test_comment_pagination_follows_cursor(monkeypatch):
         "pageInfo": {"hasNextPage": False, "endCursor": None},
         "nodes": [
             {
-                "author": {"login": "second"},
+                "author": {"login": "second", "databaseId": 4},
                 "body": "I'll take this on",
                 "createdAt": "2026-09-03T00:00:00Z",
                 "url": "https://github.com/o/r/issues/1#c2",
@@ -913,3 +1043,110 @@ def test_thread_session_registry_does_not_keep_finished_threads_alive(monkeypatc
     _thread_sessions(3).clear()
     gc.collect()
     assert len(graphql._THREAD_SESSIONS) == 0
+
+
+def test_issue_query_requests_database_id():
+    assert "databaseId" in graphql.ISSUE_QUERY
+    assert "...ActorIdentity" in graphql.ISSUE_QUERY
+    assert "... on EnterpriseUserAccount { databaseId }" in graphql.ISSUE_QUERY
+    assert "assignees(first: 20) { nodes { login databaseId } }" in graphql.ISSUE_QUERY
+    assert "nodes { author { user { login databaseId } email } }" in graphql.ISSUE_QUERY
+
+
+def test_graphql_commit_dedup_keys_on_database_id():
+    same_person = {
+        "defaultBranchRef": {
+            "target": {
+                "history": {
+                    "nodes": [
+                        {"author": {"user": {"login": "alice", "databaseId": 42}, "email": "a@x"}},
+                        {
+                            "author": {
+                                "user": {"login": "alice-new", "databaseId": 42},
+                                "email": "a2@x",
+                            }
+                        },
+                    ]
+                }
+            }
+        }
+    }
+    assert len(graphql._collect_contributors(same_person)) == 1
+
+    two_people = {
+        "defaultBranchRef": {
+            "target": {
+                "history": {
+                    "nodes": [
+                        {"author": {"user": {"login": "alice", "databaseId": 42}, "email": "a@x"}},
+                        {"author": {"user": {"login": "alice", "databaseId": 99}, "email": "a@x"}},
+                    ]
+                }
+            }
+        }
+    }
+    assert len(graphql._collect_contributors(two_people)) == 2
+
+    login_only = {
+        "defaultBranchRef": {
+            "target": {
+                "history": {
+                    "nodes": [
+                        {"author": {"user": {"login": "alice"}, "email": "a@x"}},
+                    ]
+                }
+            }
+        }
+    }
+    assert len(graphql._collect_contributors(login_only)) == 0
+
+
+def test_graphql_claimant_identity_across_rename_and_takeover(monkeypatch):
+    now = datetime.now(timezone.utc)
+    claim_ts = (now - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent_ts = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    repo_renamed = _repo_node_no_taken()
+    repo_renamed["issue"]["comments"] = {
+        "totalCount": 2,
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+        "nodes": [
+            {
+                "author": {"login": "alice", "databaseId": 42},
+                "body": "I would like to work on this",
+                "createdAt": claim_ts,
+                "url": "https://github.com/o/r/issues/1#c1",
+            },
+            {
+                "author": {"login": "alice-new", "databaseId": 42},
+                "body": "Still working on it",
+                "createdAt": recent_ts,
+                "url": "https://github.com/o/r/issues/1#c2",
+            },
+        ],
+    }
+    findings = _run_with_fake_transport(monkeypatch, _payload(repo_renamed))
+    assert findings["claimants"][0]["author_id"] == 42
+    assert findings["claimants"][0]["days_since_claimant_activity"] == 1
+
+    repo_takeover = _repo_node_no_taken()
+    repo_takeover["issue"]["comments"] = {
+        "totalCount": 2,
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+        "nodes": [
+            {
+                "author": {"login": "alice", "databaseId": 42},
+                "body": "I would like to work on this",
+                "createdAt": claim_ts,
+                "url": "https://github.com/o/r/issues/1#c1",
+            },
+            {
+                "author": {"login": "alice", "databaseId": 99},
+                "body": "Unrelated comment",
+                "createdAt": recent_ts,
+                "url": "https://github.com/o/r/issues/1#c2",
+            },
+        ],
+    }
+    findings2 = _run_with_fake_transport(monkeypatch, _payload(repo_takeover))
+    assert findings2["claimants"][0]["days_since_claimant_activity"] == 20

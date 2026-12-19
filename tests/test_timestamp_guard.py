@@ -70,8 +70,7 @@ def test_graphql_count_recent_merges_malformed_timestamp():
     assert count == 1
 
 
-def test_graphql_oldest_merged_at_malformed_timestamp():
-    """Malformed mergedAt in oldest merged node returns fallback datetime.min."""
-    payload = {"nodes": [{"mergedAt": "corrupted-date"}]}
-    oldest = graphql._oldest_merged_at(payload)
-    assert oldest == datetime.min.replace(tzinfo=timezone.utc)
+def test_graphql_merge_page_malformed_timestamp():
+    """An unknown update time cannot prove that later pages are stale."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+    assert not graphql._merge_page_stale({"nodes": [{"updatedAt": "corrupted-date"}]}, cutoff)

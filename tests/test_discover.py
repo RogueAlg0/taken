@@ -2,6 +2,7 @@
 
 import base64
 import json
+import zlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -10,22 +11,33 @@ from taken import checks, discover
 from taken.cli import main
 from taken.verdict import TAKEN, decide
 
+_UNSET = object()
+
+
+def _uid(login):
+    return zlib.crc32(login.lower().encode("utf-8")) + 1
+
 
 def search_item(number, days_ago):
     updated = (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
         "number": number,
         "title": f"issue {number}",
-        "user": {"login": "alice"},
+        "user": {"id": _uid("alice"), "login": "alice"},
         "repository_url": "https://api.github.com/repos/octo/repo",
         "updated_at": updated,
         "html_url": f"https://github.com/octo/repo/issues/{number}",
     }
 
 
-def comment(login, body="looks good, thanks", author_association="MEMBER"):
+def comment(login, body="looks good, thanks", author_association="MEMBER", user_id=_UNSET):
+    user = {"login": login}
+    if user_id is _UNSET:
+        user["id"] = _uid(login)
+    elif user_id is not None:
+        user["id"] = user_id
     return {
-        "user": {"login": login},
+        "user": user,
         "body": body,
         "author_association": author_association,
         "created_at": "2026-09-20T00:00:00Z",
@@ -41,6 +53,9 @@ def make_fake(items, states, comments_map, labels_map=None, contributing=False):
                 "incomplete_results": False,
                 "items": items,
             }
+        if endpoint.startswith("users/"):
+            login = endpoint.split("/", 1)[1]
+            return {"id": _uid(login.lower()), "login": login}
         if "/issues/" in endpoint:
             number = int(endpoint.split("/issues/")[1].split("/")[0])
             if endpoint.endswith("/comments"):
@@ -53,9 +68,9 @@ def make_fake(items, states, comments_map, labels_map=None, contributing=False):
                 "state": "open",
                 "title": f"issue {number}",
                 "labels": labels,
-                "assignees": [{"login": "dk5488"}] if kind == "taken" else [],
+                "assignees": [{"id": _uid("dk5488"), "login": "dk5488"}] if kind == "taken" else [],
                 "comments": len(comments_map.get(number, [])),
-                "user": {"login": "alice"},
+                "user": {"id": _uid("alice"), "login": "alice"},
                 "html_url": f"https://github.com/octo/repo/issues/{number}",
                 "created_at": "2026-01-01T00:00:00Z",
             }
@@ -265,6 +280,19 @@ def test_build_query_keeps_labels_with_other_punctuation():
     )
 
 
+def test_build_query_quotes_a_multi_word_language():
+    q = discover.build_query("good first issue", language="Jupyter Notebook")
+    assert q == 'is:open is:issue no:assignee label:"good first issue" language:"Jupyter Notebook"'
+    q2 = discover.build_query("good first issue", language="python")
+    assert q2 == 'is:open is:issue no:assignee label:"good first issue" language:python'
+
+
+@pytest.mark.parametrize("lang", ['Python" OR repo:evil/x', '"', 'say "hi"'])
+def test_build_query_rejects_a_language_with_a_double_quote(lang):
+    with pytest.raises(ValueError, match="double quote"):
+        discover.build_query("good first issue", language=lang)
+
+
 def test_discover_rejects_a_quoted_label_before_any_search(monkeypatch, capsys):
     def no_api_calls(*args, **kwargs):
         raise AssertionError("a bad label must be rejected before any API call")
@@ -278,8 +306,21 @@ def test_discover_rejects_a_quoted_label_before_any_search(monkeypatch, capsys):
     assert "argument --label:" in capsys.readouterr().err
 
 
+def test_discover_rejects_a_quoted_language_before_any_search(monkeypatch, capsys):
+    def no_api_calls(*args, **kwargs):
+        raise AssertionError("a bad language must be rejected before any API call")
+
+    monkeypatch.setattr(checks, "search_issues", no_api_calls)
+    monkeypatch.setattr(checks, "search_issues_page", no_api_calls)
+    monkeypatch.setattr(discover, "discover", no_api_calls)
+    with pytest.raises(SystemExit) as exc:
+        main(["--discover", "--language", 'Python" OR repo:evil/x'])
+    assert exc.value.code == 3
+    assert "argument --language:" in capsys.readouterr().err
+
+
 def test_maintainer_engaged():
-    issue = {"author": "alice"}
+    issue = {"author": "alice", "author_id": _uid("alice")}
     assert discover.maintainer_engaged(issue, [comment("maintainer-bob")]) is True
     assert discover.maintainer_engaged(issue, [comment("alice")]) is False
     assert discover.maintainer_engaged(issue, [comment("some[bot]")]) is False
@@ -287,7 +328,7 @@ def test_maintainer_engaged():
 
 
 def test_maintainer_engaged_uses_author_association():
-    issue = {"author": "alice"}
+    issue = {"author": "alice", "author_id": _uid("alice")}
     for assoc in ("OWNER", "MEMBER", "COLLABORATOR"):
         assert (
             discover.maintainer_engaged(issue, [comment("pat", author_association=assoc)]) is True
@@ -299,15 +340,53 @@ def test_maintainer_engaged_uses_author_association():
 
 
 def test_maintainer_engaged_ignores_me():
-    issue = {"author": "alice"}
-    mine = [comment("me", author_association="MEMBER")]
-    assert discover.maintainer_engaged(issue, mine, me="me") is False
+    issue = {"author": "alice", "author_id": _uid("alice")}
+    mine = [comment("me", author_association="MEMBER", user_id=777)]
+    assert discover.maintainer_engaged(issue, mine, me=777) is False
     assert discover.maintainer_engaged(issue, mine) is True
     assert (
         discover.maintainer_engaged(
-            issue, mine + [comment("owner-amy", author_association="OWNER")], me="me"
+            issue, mine + [comment("owner-amy", author_association="OWNER")], me=777
         )
         is True
+    )
+
+
+def test_maintainer_engaged_tracks_ids_across_rename_and_rejects_unresolvable():
+    issue = {"author": "alice", "author_id": 101}
+    # Same ID as issue author under a new login is one person (author does not count).
+    assert (
+        discover.maintainer_engaged(
+            issue, [comment("alice-renamed", author_association="MEMBER", user_id=101)]
+        )
+        is False
+    )
+    # Different ID even with the author's login is two people (maintainer counts).
+    assert (
+        discover.maintainer_engaged(
+            issue, [comment("alice", author_association="MEMBER", user_id=202)]
+        )
+        is True
+    )
+    # Same numeric --me ID under a new login is still skipped.
+    assert (
+        discover.maintainer_engaged(
+            issue, [comment("new-me", author_association="MEMBER", user_id=777)], me=777
+        )
+        is False
+    )
+    # Pre-change issue or comment without numeric ID is unresolvable.
+    assert (
+        discover.maintainer_engaged(
+            {"author": "alice"}, [comment("pat", author_association="OWNER", user_id=202)]
+        )
+        is False
+    )
+    assert (
+        discover.maintainer_engaged(
+            issue, [comment("pat", author_association="OWNER", user_id=None)]
+        )
+        is False
     )
 
 
@@ -462,6 +541,15 @@ def test_discover_jobs_flag_rejected_when_zero(faked, capsys):
     assert "--jobs must be at least 1" in capsys.readouterr().err
 
 
+def test_discover_jobs_zero_exits_before_identity_probe(monkeypatch, capsys):
+    """--jobs 0 is a usage error: exit 3 before the budget identity probe runs (#577)."""
+    probes = []
+    monkeypatch.setattr(checks, "_github_identity", lambda: probes.append(1))
+    assert main(["--discover", "--label", "good first issue", "--jobs", "0"]) == 3
+    assert "--jobs must be at least 1" in capsys.readouterr().err
+    assert probes == []
+
+
 def test_discover_negative_limit_yields_empty_not_truncated(monkeypatch):
     """A negative limit must not slice off the top candidate (ranked[:-1])."""
     items = [search_item(1, 1), search_item(2, 2)]
@@ -482,11 +570,11 @@ def test_discover_cli_rejects_negative_limit(capsys):
 
 
 def test_maintainer_engaged_ignores_me_case_insensitively():
-    issue = {"author": "alice"}
-    mine = [comment("RogueAlg0", author_association="MEMBER")]
-    assert discover.maintainer_engaged(issue, mine, me="roguealg0") is False
-    assert discover.maintainer_engaged(issue, mine, me="ROGUEALG0") is False
-    assert discover.maintainer_engaged(issue, mine, me="someone-else") is True
+    issue = {"author": "alice", "author_id": _uid("alice")}
+    mine = [comment("RogueAlg0", author_association="MEMBER", user_id=42)]
+    assert discover.maintainer_engaged(issue, mine, me=42) is False
+    assert discover.maintainer_engaged(issue, mine, me="42") is False
+    assert discover.maintainer_engaged(issue, mine, me=99) is True
 
 
 def test_discover_me_comment_case_insensitive(monkeypatch, capsys):
@@ -686,3 +774,127 @@ def test_payload_closed_state_verdicts_taken_without_get(monkeypatch):
     verdict, reasons = decide(findings)
     assert verdict == TAKEN
     assert any("closed" in reason for reason in reasons)
+
+
+# --- rate-limit preflight (issue #156) ---
+
+
+def _snapshot(core=5000, graphql=5000):
+    return {
+        "core_remaining": core,
+        "core_limit": 5000,
+        "core_reset": "2026-11-27T05:00:00+00:00",
+        "graphql_remaining": graphql,
+        "graphql_limit": 5000,
+        "graphql_reset": "2026-11-27T05:30:00+00:00",
+    }
+
+
+def _pool(*repos):
+    return [("octo", repo, n, search_item(n, 1)) for n, repo in enumerate(repos, start=1)]
+
+
+def test_short_budget_warns_and_still_verifies(faked, monkeypatch):
+    monkeypatch.setattr(checks, "rate_limit_snapshot", lambda: _snapshot(core=2))
+    warnings = []
+    options = discover.DiscoverOptions(
+        label="good first issue", jobs=1, on_budget_warning=warnings.append
+    )
+    results = discover.discover(options)
+    assert [r["target"] for r in results] == ["octo/repo#1", "octo/repo#3"]
+    assert results.verified == 3  # warned, not stopped
+    # Three issues from one repo: per-issue cost three times, repo cost once.
+    needed = 3 * discover.REST_CALLS_PER_CANDIDATE + discover.REST_CALLS_PER_REPO
+    assert warnings == [
+        f"rate limit: verifying 3 candidates may take about {needed} REST calls, "
+        "2 left until 2026-11-27T05:00:00+00:00; "
+        "continuing, since early stop usually spends less"
+    ]
+
+
+def test_enough_budget_does_not_warn(faked, monkeypatch):
+    monkeypatch.setattr(checks, "rate_limit_snapshot", lambda: _snapshot())
+    warnings = []
+    options = discover.DiscoverOptions(
+        label="good first issue", jobs=1, on_budget_warning=warnings.append
+    )
+    discover.discover(options)
+    assert warnings == []
+
+
+def test_missing_snapshot_runs_as_before(faked, monkeypatch):
+    monkeypatch.setattr(checks, "rate_limit_snapshot", lambda: None)
+    warnings = []
+    options = discover.DiscoverOptions(
+        label="good first issue", jobs=1, on_budget_warning=warnings.append
+    )
+    results = discover.discover(options)
+    assert warnings == []
+    assert len(results) == 2
+
+
+def test_no_snapshot_without_a_warning_callback(faked, monkeypatch):
+    def no_snapshot():
+        raise AssertionError("rate_limit snapshot taken with nobody to warn")
+
+    monkeypatch.setattr(checks, "rate_limit_snapshot", no_snapshot)
+    results = discover.discover(discover.DiscoverOptions(label="good first issue", jobs=1))
+    assert len(results) == 2
+
+
+def test_no_snapshot_when_nothing_will_be_verified(faked, monkeypatch):
+    def no_snapshot():
+        raise AssertionError("rate_limit snapshot taken for a run that verifies nothing")
+
+    monkeypatch.setattr(checks, "rate_limit_snapshot", no_snapshot)
+    options = discover.DiscoverOptions(
+        label="good first issue", limit=0, on_budget_warning=lambda message: None
+    )
+    assert discover.discover(options) == []
+
+
+def test_rest_estimate_counts_each_repo_once():
+    pool = _pool("a", "a", "b")
+    needed = 3 * discover.REST_CALLS_PER_CANDIDATE + 2 * discover.REST_CALLS_PER_REPO
+    assert discover.budget_warnings(_snapshot(core=needed), pool, "rest") == []
+    assert len(discover.budget_warnings(_snapshot(core=needed - 1), pool, "rest")) == 1
+
+
+@pytest.mark.parametrize("mode", ["graphql", "persistent"])
+def test_graphql_modes_check_graphql_points_and_rest_calls(mode):
+    pool = _pool("a", "b", "c")
+    points = 3 * discover.GRAPHQL_POINTS_PER_CANDIDATE
+    assert discover.budget_warnings(_snapshot(graphql=1), pool, mode) == [
+        f"rate limit: verifying 3 candidates may take about {points} GraphQL points, "
+        "1 left until 2026-11-27T05:30:00+00:00; "
+        "continuing, since early stop usually spends less"
+    ]
+    # The GraphQL path still fetches comments over REST for GO candidates.
+    [rest] = discover.budget_warnings(_snapshot(core=0), pool, mode)
+    assert "REST calls, 0 left until 2026-11-27T05:00:00+00:00" in rest
+    # A core budget the REST path would need, but GraphQL does not, is fine.
+    core = 3 * discover.GRAPHQL_REST_CALLS_PER_CANDIDATE
+    assert discover.budget_warnings(_snapshot(core=core), pool, mode) == []
+
+
+def test_rest_mode_ignores_the_graphql_budget():
+    pool = _pool("a")
+    assert discover.budget_warnings(_snapshot(graphql=0), pool, "rest") == []
+    assert len(discover.budget_warnings(_snapshot(core=0), pool, "rest")) == 1
+
+
+def test_snapshot_without_numbers_does_not_warn():
+    pool = _pool("a")
+    assert discover.budget_warnings(None, pool, "rest") == []
+    assert discover.budget_warnings({"core_remaining": None}, pool, "rest") == []
+    assert discover.budget_warnings({}, pool, "graphql") == []
+
+
+def test_cli_prints_budget_warning_to_stderr(faked, monkeypatch, capsys):
+    monkeypatch.setattr(checks, "rate_limit_snapshot", lambda: _snapshot(core=2))
+    assert main(["--discover", "--label", "good first issue", "--rest"]) == 0
+    out = capsys.readouterr()
+    assert len(out.out.strip("\n").splitlines()) == 2  # the run still finished
+    warning = [line for line in out.err.splitlines() if line.startswith("warning: rate limit:")]
+    assert len(warning) == 1
+    assert "2 left until 2026-11-27T05:00:00+00:00" in warning[0]

@@ -57,6 +57,26 @@ add the `(#123)` reference; the release build appends the reference from
 the file name. See `changes/README.md` for the full rules, including a
 second fragment for one issue and a change with no issue number.
 
+## Fuzzing
+
+`fuzz/` holds atheris fuzz targets for the code that parses GitHub API
+responses and cache files. ClusterFuzzLite runs them on pull requests that
+touch `taken/` or `fuzz/`, and daily on `main`. A target passes when every
+input ends in parsed data or a `TakenError`; any other exception is a crash.
+`tests/test_fuzz_targets.py` replays the seed corpus in `fuzz/corpus/` under
+plain pytest. To fuzz locally you need Linux and atheris (it is not a
+project dependency):
+
+```
+pip install atheris
+mkdir -p /tmp/taken-corpus
+python fuzz/graphql_response_fuzzer.py -dict=fuzz/json.dict -max_total_time=300 \
+    /tmp/taken-corpus fuzz/corpus/graphql_response_fuzzer
+```
+
+When a fuzzer finds a crash, fix it with a regression test and add the
+crashing input to the target's corpus folder.
+
 ## Two gotchas
 
 - **Vendored docs copies.** `docs/console/py/checks.py`, `docs/console/py/verdict.py`,

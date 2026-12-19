@@ -20,7 +20,7 @@ raises TransportAuthError and the caller falls back to the subprocess
 path: degraded, not dead.
 
 Pacing: every request first goes through the shared token-bucket pacer
-(~/workspace/bin/gh_throttle.py) when it is available, so old and new
+when one is configured (TAKEN_THROTTLE_BIN_DIR), so old and new
 transports share one budget during rollout. A second, additive layer
 reads X-RateLimit-Remaining / X-RateLimit-Reset on every response and
 sleeps preemptively when the budget is nearly spent.
@@ -45,13 +45,14 @@ _USER_AGENT = f"taken/{__version__} (httpx)"
 # Prefix for the Authorization header value (S1192: defined once).
 _BEARER_PREFIX = "Bearer "
 
-# Well-known locations for this environment's credential broker and the
-# shared token-bucket pacer (the same paths the project's own `gh` shim
-# uses). Both are optional: when absent, auth falls back to
+# Optional locations for a credential broker and the shared token-bucket
+# pacer, set through the environment (TAKEN_CREDENTIAL_BROKER_DIR and
+# TAKEN_THROTTLE_BIN_DIR). When unset, auth falls back to
 # GH_TOKEN/GITHUB_TOKEN (then to the subprocess path) and pacing relies
-# on the header-aware backoff alone.
-_CREDENTIAL_BROKER_DIR = "/opt/hatch/skills/skill-creator/bin"
-_THROTTLE_BIN_DIR = os.path.expanduser("~/workspace/bin")
+# on the header-aware backoff alone. There are no default paths: a
+# hardcoded location would only ever be right on one machine.
+_CREDENTIAL_BROKER_DIR = os.environ.get("TAKEN_CREDENTIAL_BROKER_DIR")
+_THROTTLE_BIN_DIR = os.environ.get("TAKEN_THROTTLE_BIN_DIR")
 
 # Preemptive rate-limit sleep: when the last response showed this many (or
 # fewer) requests remaining, wait for the reset window before sending more.
@@ -77,8 +78,10 @@ class TransportRateLimited(TransportError):
     """Preemptive backoff: the last response showed an exhausted budget."""
 
     def __init__(self, reset_epoch):
+        # None (or 0) means the reset time is unknown, as on a bare 429.
         self.reset_epoch = reset_epoch
-        super().__init__(f"rate limit budget exhausted; resets at {reset_epoch}")
+        when = f"; resets at {reset_epoch}" if reset_epoch else ""
+        super().__init__(f"rate limit budget exhausted{when}")
 
 
 def use_httpx():
@@ -208,8 +211,12 @@ def _broker_entry_fn():
         return dynamic_credential_entry
     except ImportError:
         pass
-    if os.path.isdir(_CREDENTIAL_BROKER_DIR) and _CREDENTIAL_BROKER_DIR not in sys.path:
-        # Same well-known broker path the project's own `gh` shim uses.
+    if (
+        _CREDENTIAL_BROKER_DIR
+        and os.path.isdir(_CREDENTIAL_BROKER_DIR)
+        and _CREDENTIAL_BROKER_DIR not in sys.path
+    ):
+        # Broker dir comes from TAKEN_CREDENTIAL_BROKER_DIR, when set.
         sys.path.insert(0, _CREDENTIAL_BROKER_DIR)
         try:
             from dynamic_credentials import (
@@ -276,7 +283,7 @@ def _load_throttle():
         return _throttle_fn
     except ImportError:
         pass
-    if os.path.isdir(_THROTTLE_BIN_DIR) and _THROTTLE_BIN_DIR not in sys.path:
+    if _THROTTLE_BIN_DIR and os.path.isdir(_THROTTLE_BIN_DIR) and _THROTTLE_BIN_DIR not in sys.path:
         sys.path.insert(0, _THROTTLE_BIN_DIR)
         try:
             from gh_throttle import throttle
@@ -351,6 +358,20 @@ def _single_get(endpoint, params, bearer, timeout, etag=None):
     return resp.status_code, resp.text, dict(resp.headers)
 
 
+_request_hook = None
+
+
+def set_request_hook(hook):
+    """Register a callable(endpoint) invoked immediately before each HTTP send."""
+    global _request_hook
+    _request_hook = hook
+
+
+def _before_http_request(endpoint):
+    if _request_hook is not None:
+        _request_hook(endpoint)
+
+
 def api_get(endpoint, params=None, timeout=DEFAULT_TIMEOUT, etag=None):
     """GET one GitHub API path; return (status_code, body_text, headers).
 
@@ -370,6 +391,7 @@ def api_get(endpoint, params=None, timeout=DEFAULT_TIMEOUT, etag=None):
     bearer = _resolve_bearer()
     if bearer is None:
         raise TransportAuthError("no credential available for the httpx transport")
+    _before_http_request(endpoint)
     status, body, headers = _single_get(endpoint, params, bearer, timeout, etag=etag)
     if status == 401 and _surrogate is not None:
         # The surrogate may have expired: refresh once, retry once.
@@ -377,8 +399,12 @@ def api_get(endpoint, params=None, timeout=DEFAULT_TIMEOUT, etag=None):
         bearer = _resolve_bearer()
         if bearer is None:
             raise TransportAuthError("credential refresh failed for the httpx transport")
+        _before_http_request(endpoint)
         status, body, headers = _single_get(endpoint, params, bearer, timeout, etag=etag)
     return status, body, headers
+
+
+_ORIG_API_GET = api_get
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +451,9 @@ def _note_graphql_rate_limit(block):
         with _graphql_rate_lock:
             _graphql_rate_state["remaining"] = int(remaining) if remaining is not None else None
             _graphql_rate_state["reset"] = reset
-    except (TypeError, ValueError, AttributeError):
+    # OverflowError: int() of a JSON number too big for a float (1e999).
+    # OSError: a naive resetAt far from now has no local time on Windows.
+    except (TypeError, ValueError, AttributeError, OverflowError, OSError):
         pass
 
 
@@ -486,6 +514,7 @@ def api_graphql(query, variables=None, timeout=DEFAULT_TIMEOUT):
     bearer = _resolve_bearer()
     if bearer is None:
         raise TransportAuthError("no credential available for the httpx transport")
+    _before_http_request("graphql")
     status, text = _single_graphql_post(query, variables, bearer, timeout)
     if status == 401 and _surrogate is not None:
         # The surrogate may have expired: refresh once, retry once.
@@ -493,18 +522,25 @@ def api_graphql(query, variables=None, timeout=DEFAULT_TIMEOUT):
         bearer = _resolve_bearer()
         if bearer is None:
             raise TransportAuthError("credential refresh failed for the httpx transport")
+        _before_http_request("graphql")
         status, text = _single_graphql_post(query, variables, bearer, timeout)
     if status == 429:
-        raise TransportRateLimited(0)
+        raise TransportRateLimited(None)
     if status >= 400:
         raise TransportError(f"GraphQL query failed: HTTP {status}")
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise TransportError("GraphQL response was not JSON") from exc
     if not isinstance(payload, dict):
         raise TransportError("GraphQL response was not a JSON object")
-    rate_block = (payload.get("data") or {}).get("rateLimit")
+    data = payload.get("data")
+    # The caller checks `data`; a non-object here must not crash the
+    # rateLimit lookup before that check runs.
+    rate_block = data.get("rateLimit") if isinstance(data, dict) else None
     if isinstance(rate_block, dict):
         _note_graphql_rate_limit(rate_block)
     return status, payload
+
+
+_ORIG_API_GRAPHQL = api_graphql

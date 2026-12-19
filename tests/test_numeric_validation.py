@@ -105,3 +105,17 @@ def test_mcp_discover_label_rejects_a_double_quote(monkeypatch):
     coro = mcp.call_tool("discover_candidates", {"label": 'help" OR repo:x'})
     with pytest.raises(ToolError, match="should match pattern"):
         asyncio.run(coro)
+
+
+def test_mcp_discover_language_rejects_a_double_quote(monkeypatch):
+    # Same boundary check on language: a quote would break out of the
+    # quoted language search qualifier (issue #608).
+    def no_api_calls(*args, **kwargs):
+        raise AssertionError("a quoted language must be rejected before any API call")
+
+    monkeypatch.setattr(checks, "gh_api", no_api_calls)
+    monkeypatch.setattr(discover, "discover", no_api_calls)
+
+    coro = mcp.call_tool("discover_candidates", {"language": 'Python" OR repo:x'})
+    with pytest.raises(ToolError, match="should match pattern"):
+        asyncio.run(coro)
