@@ -170,7 +170,8 @@ def budget_warnings(snapshot, candidates, mode, budget_calls=None):
         remaining = snapshot.get(f"{bucket}_remaining")
         if not isinstance(remaining, int) or remaining >= capped_needed:
             continue
-        reset = snapshot.get(f"{bucket}_reset") or "an unknown time"
+        reset_at = checks._parse_ts(snapshot.get(f"{bucket}_reset"))
+        reset = checks.display_time(reset_at) if reset_at else "an unknown time"
         warnings.append(
             f"rate limit: verifying {count} candidates may take about {needed} {unit}, "
             f"{remaining} left until {reset}; continuing, since early stop usually spends less"
