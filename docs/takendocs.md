@@ -13,9 +13,9 @@ usage: taken [-h] [--file PATH] [--limit N] [--label LABEL] [--discover]
              [--jobs N] [--no-progress] [--allocation {bandit,recency}]
              [--explore-floor P] [--pool N] [--labels LABELS] [--stop-after N]
              [--budget-calls N] [--health] [--claim-wait-days N]
-             [--pr-stale-days N] [--gfi-stale-days N] [--json] [--verbose]
-             [--debug] [--me LOGIN] [--no-cache] [--clear-cache] [--graphql]
-             [--rest] [--persistent-session] [--pr-idle-days N]
+             [--pr-stale-days N] [--gfi-stale-days N] [--json] [--utc]
+             [--verbose] [--debug] [--me LOGIN] [--no-cache] [--clear-cache]
+             [--graphql] [--rest] [--persistent-session] [--pr-idle-days N]
              [--claim-silence-days N] [--claim-silence-complex-days N]
              [--version]
              [targets ...]
@@ -76,6 +76,9 @@ options:
   --gfi-stale-days N    health: a good first issue or hacktoberfest label
                         counts as stale after N days untouched (default: 30).
   --json                print the full findings as JSON.
+  --utc                 show absolute times (such as rate limit resets) in UTC
+                        instead of your local timezone; JSON output always
+                        carries an explicit offset.
   --verbose             print an API usage summary (calls per endpoint, cache
                         hits/misses) to stderr at the end of the run.
   --debug               print a machine-readable JSON debug report (wall-clock

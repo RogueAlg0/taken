@@ -66,8 +66,9 @@ TAKEN wins over CAUTION, which wins over GO.
   skimming before you start).
 - GO: none of the above.
 
-The claimant scan is a heuristic over comment text, not proof. The verdict
-always prints its evidence so you can judge for yourself.
+The claimant scan skips logins ending in `[bot]` so automated reminders
+cannot count as claims. It looks for phrases in other comments and prints
+the evidence so you can judge for yourself.
 
 Exit codes: 0 means GO, 1 means TAKEN, 2 means CAUTION, 3 means something
 broke (bad target or flag, no `gh`, API error).
@@ -109,6 +110,8 @@ A clean issue, with your own volunteering comment filtered out:
 - `--json`: print the full findings as JSON instead of the human summary
 - `--me LOGIN`: ignore your own comments when scanning for claimants
 - `--no-cache`: bypass the one-hour API response cache
+- `--utc`: show absolute times, such as a rate limit reset, in UTC instead of
+  your local timezone (`--json` output always carries an explicit offset)
 - `--rest`: force the REST fetch path (the default is GraphQL for logged-in users)
 - `--health`: maintainer report for one repo instead of a contributor verdict
 

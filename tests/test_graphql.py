@@ -1101,6 +1101,15 @@ def test_graphql_commit_dedup_keys_on_database_id():
     assert len(graphql._collect_contributors(login_only)) == 0
 
 
+def test_graphql_ignores_bot_claims_without_a_numeric_id(monkeypatch):
+    repo = _go_repo_node()
+    comment = repo["issue"]["comments"]["nodes"][0]
+    comment["author"] = {"login": "triage[bot]"}
+    comment["body"] = "Comment below if you are still working on this issue."
+    findings = _run_with_fake_transport(monkeypatch, _payload(repo))
+    assert findings["claimants"] == []
+
+
 def test_graphql_claimant_identity_across_rename_and_takeover(monkeypatch):
     now = datetime.now(timezone.utc)
     claim_ts = (now - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
