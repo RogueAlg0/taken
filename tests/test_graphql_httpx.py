@@ -395,10 +395,11 @@ def test_graphql_rate_limit_message_omits_unknown_reset(clean_env, monkeypatch):
             graphql._fetch_via_httpx_transport("query Q { x }", {})
         assert "resets at" not in str(exc.value)
 
+    monkeypatch.setattr(checks, "_DISPLAY_UTC", True)
     monkeypatch.setattr(transport, "api_graphql", limited(1893456000))
     with pytest.raises(checks.RateLimitError) as exc:
         graphql._fetch_via_httpx_transport("query Q { x }", {})
-    assert "(resets at 1893456000)" in str(exc.value)
+    assert "(resets at 2030-01-01 00:00 UTC)" in str(exc.value)
 
 
 def test_graphql_via_httpx_retries_rate_limit(clean_env, monkeypatch):

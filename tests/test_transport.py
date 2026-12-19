@@ -350,9 +350,10 @@ def test_http_rate_limit_message_secondary():
     assert "No verdict was recorded" in msg
 
 
-def test_http_rate_limit_message_reset():
+def test_http_rate_limit_message_reset(monkeypatch):
+    monkeypatch.setattr(checks, "_DISPLAY_UTC", True)
     msg = checks._http_rate_limit_message("repos/o/r", reset_epoch=1893456000)
-    assert "2030-01-01 00:00" in msg
+    assert "resets 2030-01-01 00:00 UTC." in msg
 
 
 def test_http_rate_limit_message_fallback():
@@ -408,7 +409,8 @@ def test_gh_api_run_httpx_preemptive_limit_maps(monkeypatch):
         raise transport.TransportRateLimited(1893456000)
 
     monkeypatch.setattr(transport, "api_get", fake)
-    with pytest.raises(checks.RateLimitError, match="2030-01-01"):
+    monkeypatch.setattr(checks, "_DISPLAY_UTC", True)
+    with pytest.raises(checks.RateLimitError, match="2030-01-01 00:00 UTC"):
         checks._gh_api_run_httpx("repos/o/r", None, paced=False)
 
 
