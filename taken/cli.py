@@ -464,9 +464,7 @@ def _read_targets_file(args, targets):
     return None
 
 
-def _run_discover_command(parser, args):
-    if args.targets or args.file:
-        parser.error("--discover takes no targets")
+def _validate_discover_filters(parser, args):
     if args.label is not None and getattr(args, "labels", None) is not None:
         parser.error("use either --label or --labels, not both")
     if args.label is not None:
@@ -491,6 +489,12 @@ def _run_discover_command(parser, args):
             discover.check_topic(args.topic)
         except ValueError as exc:
             parser.error(f"argument --topic: {exc}")
+
+
+def _run_discover_command(parser, args):
+    if args.targets or args.file:
+        parser.error("--discover takes no targets")
+    _validate_discover_filters(parser, args)
     if args.jobs < 1:
         # Usage error: exit 3 before _run_with_stats so the budget identity
         # probe (a gh call) never fires, as for unparseable targets.

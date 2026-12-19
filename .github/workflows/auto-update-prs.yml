@@ -10,10 +10,10 @@ jobs:
   update:
     runs-on: ubuntu-latest
     # Least privilege for auto_update_prs.py: update-branch pushes to PR
-    # branches (contents: write); listing PRs only reads (was write).
+    # branches (contents: write) and is a pull-request write endpoint.
     permissions:
       contents: write
-      pull-requests: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Update stale PR branches

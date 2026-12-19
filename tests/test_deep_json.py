@@ -38,8 +38,8 @@ def test_body_is_too_deep_for_the_decoder():
 
 
 @pytest.mark.parametrize("use_httpx", [False, True], ids=["gh", "httpx"])
-def test_rest_deep_body_is_not_json(fake_net, use_httpx):
-    harness.STATE.use_httpx = use_httpx
+def test_rest_deep_body_is_not_json(fake_net, monkeypatch, use_httpx):
+    monkeypatch.setattr(harness.STATE, "use_httpx", use_httpx)
     with pytest.raises(checks.TakenError, match="did not return JSON"):
         checks.gh_api(harness.REST_ISSUE)
 
@@ -72,7 +72,7 @@ def test_deep_cache_file_reads_as_a_miss(fake_net, monkeypatch):
     assert checks._load_cache_file(key) is None
 
     # A lookup falls through to the network and returns the fresh body.
-    harness.STATE.body = '{"state": "open"}'
+    monkeypatch.setattr(harness.STATE, "body", '{"state": "open"}')
     assert checks.gh_api(harness.REST_ISSUE) == {"state": "open"}
 
 
