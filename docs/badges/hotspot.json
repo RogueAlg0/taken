@@ -6,9 +6,9 @@
   "files": [
     {
       "file": "taken/checks.py",
-      "cc": 529,
-      "commits": 73,
-      "hotspot": 38617
+      "cc": 531,
+      "commits": 74,
+      "hotspot": 39294
     },
     {
       "file": "taken/discover.py",
