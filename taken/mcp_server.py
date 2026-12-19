@@ -501,12 +501,16 @@ def discover_candidates(
     effective_parameters = {
         "limit": limit,
         "language": language,
-        "labels": [label] if label else list(discover.SEARCH_LABELS),
+        "labels": [label] if label is not None else list(discover.SEARCH_LABELS),
         "min_contributors": min_contributors,
         "me": me,
         "thresholds": thresholds,
     }
     try:
+        if label is not None:
+            discover.check_label(label)
+        if language is not None:
+            discover.check_language(language)
         options = discover.DiscoverOptions(
             limit=limit,
             language=language,
@@ -520,7 +524,7 @@ def discover_candidates(
             thresholds=thresholds,
         )
         results = discover.discover(options)
-    except (checks.TakenError, subprocess.TimeoutExpired) as exc:
+    except (checks.TakenError, subprocess.TimeoutExpired, ValueError) as exc:
         return {"effective_parameters": effective_parameters, **_error_payload(exc)}
     return {
         "effective_parameters": effective_parameters,

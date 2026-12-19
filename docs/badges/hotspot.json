@@ -1,44 +1,50 @@
 {
   "schemaVersion": 1,
   "label": "hotspots",
-  "message": "7 need attention",
+  "message": "8 need attention",
   "color": "orange",
   "files": [
     {
       "file": "taken/checks.py",
-      "cc": 480,
-      "commits": 71,
-      "hotspot": 34080
-    },
-    {
-      "file": "taken/cli.py",
-      "cc": 165,
-      "commits": 55,
-      "hotspot": 9075
+      "cc": 521,
+      "commits": 72,
+      "hotspot": 37512
     },
     {
       "file": "taken/discover.py",
-      "cc": 192,
-      "commits": 39,
-      "hotspot": 7488
+      "cc": 308,
+      "commits": 41,
+      "hotspot": 12628
+    },
+    {
+      "file": "taken/cli.py",
+      "cc": 176,
+      "commits": 56,
+      "hotspot": 9856
     },
     {
       "file": "taken/graphql.py",
-      "cc": 235,
-      "commits": 28,
-      "hotspot": 6580
+      "cc": 259,
+      "commits": 29,
+      "hotspot": 7511
+    },
+    {
+      "file": "taken/mcp_server.py",
+      "cc": 51,
+      "commits": 36,
+      "hotspot": 1836
+    },
+    {
+      "file": "taken/transport.py",
+      "cc": 108,
+      "commits": 9,
+      "hotspot": 972
     },
     {
       "file": "taken/health.py",
       "cc": 114,
       "commits": 8,
       "hotspot": 912
-    },
-    {
-      "file": "taken/transport.py",
-      "cc": 105,
-      "commits": 8,
-      "hotspot": 840
     },
     {
       "file": "taken/verdict.py",
