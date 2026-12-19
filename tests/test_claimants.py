@@ -38,6 +38,16 @@ def test_plain_comment_is_not_a_claim():
     assert hits == []
 
 
+def test_bot_reminder_is_not_a_claim_but_the_same_text_from_a_human_is():
+    body = "Comment below if you are still working on this issue."
+    comments = [
+        make_comment(body, author="github-actions[bot]", author_id=42),
+        make_comment(body, author="alice", author_id=99),
+    ]
+    assert [hit["author"] for hit in find_claimant_hits(comments)] == ["alice"]
+    assert find_claimant_hits(comments, me=99) == []
+
+
 def test_me_filtering_skips_own_comments():
     comments = [make_comment("Hi, I'd like to take this one on.", author="RogueAlg0", author_id=42)]
     assert find_claimant_hits(comments, me=42) == []

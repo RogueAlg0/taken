@@ -66,8 +66,9 @@ TAKEN wins over CAUTION, which wins over GO.
   skimming before you start).
 - GO: none of the above.
 
-The claimant scan is a heuristic over comment text, not proof. The verdict
-always prints its evidence so you can judge for yourself.
+The claimant scan skips logins ending in `[bot]` so automated reminders
+cannot count as claims. It looks for phrases in other comments and prints
+the evidence so you can judge for yourself.
 
 Exit codes: 0 means GO, 1 means TAKEN, 2 means CAUTION, 3 means something
 broke (bad target or flag, no `gh`, API error).
