@@ -19,8 +19,8 @@
     {
       "file": "taken/cli.py",
       "cc": 177,
-      "commits": 57,
-      "hotspot": 10089
+      "commits": 58,
+      "hotspot": 10266
     },
     {
       "file": "taken/graphql.py",
@@ -35,16 +35,16 @@
       "hotspot": 1836
     },
     {
+      "file": "taken/health.py",
+      "cc": 114,
+      "commits": 9,
+      "hotspot": 1026
+    },
+    {
       "file": "taken/transport.py",
       "cc": 108,
       "commits": 9,
       "hotspot": 972
-    },
-    {
-      "file": "taken/health.py",
-      "cc": 114,
-      "commits": 8,
-      "hotspot": 912
     },
     {
       "file": "taken/verdict.py",
