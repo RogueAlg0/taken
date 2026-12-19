@@ -1877,6 +1877,8 @@ def _claimant_hit(comment, me_id, now, latest_activity):
     """Build the hit dict for one comment, or None when it is not a hit."""
     user = comment.get("user") or {}
     author = user.get("login", "")
+    if isinstance(author, str) and author.endswith("[bot]"):
+        return None
     author_id = _user_id(user)
     if me_id is not None and author_id == me_id:
         return None
@@ -1907,7 +1909,7 @@ def _claimant_hit(comment, me_id, now, latest_activity):
 
 
 def find_claimant_hits(comments, me=None, now=None):
-    """Scan comment bodies for claimant language, skipping the given user ID.
+    """Scan comment bodies for claimant language, skipping bots and the given user ID.
 
     Each hit carries its age in days plus the days since the claimant's
     latest comment of any kind on the issue, so the silence-window rule in
