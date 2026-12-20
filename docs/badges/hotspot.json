@@ -7,14 +7,14 @@
     {
       "file": "taken/checks.py",
       "cc": 536,
-      "commits": 75,
-      "hotspot": 40200
+      "commits": 76,
+      "hotspot": 40736
     },
     {
       "file": "taken/discover.py",
-      "cc": 313,
-      "commits": 43,
-      "hotspot": 13459
+      "cc": 319,
+      "commits": 44,
+      "hotspot": 14036
     },
     {
       "file": "taken/cli.py",
