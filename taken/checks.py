@@ -31,6 +31,11 @@ API_TIMEOUT = 60
 HEALTH_WINDOW_DAYS = 30
 CONTRIBUTORS_WINDOW_DAYS = 90
 CACHE_TTL_SECONDS = 3600
+# A cache file that carries an ETag stays on disk this long past its last
+# write (issue #127). After the TTL the httpx transport revalidates it with
+# If-None-Match, and a 304 costs no rate-limit budget; a 304 rewrites the
+# file, so the window restarts each time the entry is revalidated.
+CACHE_ETAG_RETENTION_SECONDS = 7 * 24 * 3600
 
 # Stale-claim decay thresholds (issue #83). PR_IDLE_DAYS is the number of
 # days an open linked PR may sit without activity before its TAKEN signal
@@ -875,7 +880,12 @@ def _mem_put(key, entry):
 
 
 def _sweep_expired():
-    """Best-effort removal of stale cache files, run probabilistically."""
+    """Best-effort removal of stale cache files, run probabilistically.
+
+    A file past the TTL goes unless it carries an ETag: the httpx transport
+    can still revalidate that one with a free 304, so it stays until
+    CACHE_ETAG_RETENTION_SECONDS (issue #127).
+    """
     try:
         now = time.time()
         for name in os.listdir(os.path.join(_cache_dir(), "v2")):
@@ -883,12 +893,22 @@ def _sweep_expired():
                 continue
             path = os.path.join(_cache_dir(), "v2", name)
             try:
-                if now - os.path.getmtime(path) > CACHE_TTL_SECONDS:
-                    os.unlink(path)
+                age = now - os.path.getmtime(path)
+                if age <= CACHE_TTL_SECONDS:
+                    continue
+                if age <= CACHE_ETAG_RETENTION_SECONDS and _carries_etag(path):
+                    continue
+                os.unlink(path)
             except OSError:
                 pass
     except OSError:
         pass
+
+
+def _carries_etag(path):
+    """True when the cache file at path holds an entry a 304 could reuse."""
+    entry = _read_cache_entry(path)
+    return entry is not None and bool(entry.get("etag"))
 
 
 _PROTECTED_ROOTS = {
@@ -1086,6 +1106,11 @@ def clear_cache():
 
 
 def _load_cache_file(key):
+    """Read the cache file for key; see _read_cache_entry."""
+    return _read_cache_entry(_cache_file(key))
+
+
+def _read_cache_entry(path):
     """Read one cache file; None when it is absent, unreadable, or malformed.
 
     The file is local but not trusted to be well formed: a crash, a full
@@ -1093,7 +1118,7 @@ def _load_cache_file(key):
     with a "data" key counts as an entry; anything else reads as a miss.
     """
     try:
-        with open(_cache_file(key), encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             entry = json.load(fh)
     except (OSError, ValueError, RecursionError):
         return None

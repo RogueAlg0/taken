@@ -6,10 +6,14 @@ untouched; these cover only the new ETag behavior.
 """
 
 import json
+import os
+import time
+from pathlib import Path
 
 import pytest
 
 from taken import checks, transport
+from taken.verdict import TAKEN, decide
 
 
 @pytest.fixture
@@ -404,3 +408,116 @@ def test_gh_api_subprocess_path_ignores_etag(cache_env, tmp_path, monkeypatch):
     assert len(calls) == 1
     # Plain `gh api` invocation, no conditional-request machinery.
     assert calls[0][:3] == ["gh", "api", "--method"]
+
+
+# --- ETag entries outlive the TTL sweep (issue #127) --------------------------
+
+TWO_HOURS = 2 * 3600
+EIGHT_DAYS = 8 * 24 * 3600
+
+
+@pytest.fixture
+def no_random_sweep(monkeypatch):
+    # _cache_write sweeps on 5% of writes; keep setup and runs deterministic.
+    monkeypatch.setattr(checks.random, "random", lambda: 1.0)
+
+
+def _age(cache_file, seconds):
+    """Make a cache file look `seconds` old: both fetched_at and its mtime."""
+    entry = json.loads(cache_file.read_text())
+    entry["fetched_at"] -= seconds
+    cache_file.write_text(json.dumps(entry))
+    stamp = time.time() - seconds
+    os.utime(cache_file, (stamp, stamp))
+    checks._MEM_CACHE.clear()
+
+
+def _cache_files(tmp_path):
+    return [p for p in (tmp_path / "cache" / "v2").iterdir() if p.suffix == ".json"]
+
+
+def test_sweep_keeps_recent_etag_entries_and_drops_the_rest(cache_env, no_random_sweep):
+    entries = {
+        "fresh-plain": (None, 60),
+        "recent-etag": ('"e1"', TWO_HOURS),
+        "recent-plain": (None, TWO_HOURS),
+        "recent-unusable-etag": ('"\u00e9"', TWO_HOURS),
+        "old-etag": ('"e2"', EIGHT_DAYS),
+    }
+    paths = {}
+    for name, (etag, age) in entries.items():
+        key = checks._cache_key(f"repos/octo/{name}", None)
+        checks._cache_write(key, {"name": name}, etag=etag)
+        paths[name] = Path(checks._cache_file(checks._namespaced_key(key)))
+        _age(paths[name], age)
+
+    checks._sweep_expired()
+
+    kept = {name for name, path in paths.items() if path.exists()}
+    assert kept == {"fresh-plain", "recent-etag"}
+
+
+def _github_with_etags(routes, sent):
+    """Fake transport.api_get: 200 with an ETag, 304 when that ETag comes back."""
+
+    def fake(endpoint, params=None, timeout=60, etag=None):
+        sent.append((endpoint, etag))
+        tag = f'"{endpoint}"'
+        if etag == tag:
+            return 304, "", {}
+        return 200, json.dumps(routes[endpoint]), {"etag": tag}
+
+    return fake
+
+
+def _issue_with_open_pr():
+    return {
+        "repos/octo/repo/issues/1": {
+            "state": "open",
+            "title": "issue 1",
+            "labels": [],
+            "assignees": [],
+            "comments": 0,
+            "user": {"login": "alice"},
+            "html_url": "https://github.com/octo/repo/issues/1",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        "repos/octo/repo/issues/1/timeline": [
+            {
+                "event": "cross-referenced",
+                "source": {"issue": {"html_url": "https://github.com/octo/repo/pull/2"}},
+            }
+        ],
+        "repos/octo/repo/pulls/2": {
+            "number": 2,
+            "title": "PR 2",
+            "state": "open",
+            "merged_at": None,
+            "user": {"login": "bob"},
+            "html_url": "https://github.com/octo/repo/pull/2",
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        },
+    }
+
+
+def test_second_run_after_the_ttl_only_revalidates(
+    cache_env, httpx_env, tmp_path, monkeypatch, no_random_sweep
+):
+    sent = []
+    monkeypatch.setattr(transport, "api_get", _github_with_etags(_issue_with_open_pr(), sent))
+    assert decide(checks.run_checks("octo", "repo", 1))[0] == TAKEN
+    assert sent
+    assert all(etag is None for _, etag in sent)
+
+    # Two hours later the TTL has passed and a sweep has run.
+    for path in _cache_files(tmp_path):
+        _age(path, TWO_HOURS)
+    checks._sweep_expired()
+    checks.reset_api_stats()
+    first_run = [endpoint for endpoint, _ in sent]
+    sent.clear()
+
+    assert decide(checks.run_checks("octo", "repo", 1))[0] == TAKEN
+    assert [endpoint for endpoint, _ in sent] == first_run
+    assert all(etag == f'"{endpoint}"' for endpoint, etag in sent)
+    assert sum(checks._API_STATS["calls"].values()) == 0
