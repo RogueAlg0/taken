@@ -58,6 +58,7 @@ def default_thresholds():
 
 
 _UTC_SUFFIX = "+00:00"
+_BOT_SUFFIX = "[bot]"
 
 
 def _parse_ts(ts):
@@ -800,7 +801,7 @@ def resolve_me_id(me):
                 and _IDENTITY > 0
             ):
                 return _IDENTITY
-    if login.endswith("[bot]"):
+    if login.endswith(_BOT_SUFFIX):
         return None
     endpoint = f"users/{login}"
     _require_safe_endpoint(endpoint)
@@ -1932,7 +1933,7 @@ def _claimant_hit(comment, me_id, now, latest_activity):
     """Build the hit dict for one comment, or None when it is not a hit."""
     user = comment.get("user") or {}
     author = user.get("login", "")
-    if isinstance(author, str) and author.endswith("[bot]"):
+    if isinstance(author, str) and author.endswith(_BOT_SUFFIX):
         return None
     author_id = _user_id(user)
     if me_id is not None and author_id == me_id:
@@ -2169,7 +2170,7 @@ def _commit_author_key(commit):
     author = commit.get("author")
     if isinstance(author, dict):
         login = author.get("login") or ""
-        if login.endswith("[bot]"):
+        if login.endswith(_BOT_SUFFIX):
             return None
         uid = _user_id(author)
         if uid is not None:
