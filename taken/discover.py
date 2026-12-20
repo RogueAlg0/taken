@@ -796,6 +796,13 @@ def _fetch_search_page(query, per_page, page):
     return checks.search_issues_page(query, per_page=per_page, page=page)
 
 
+def _first_total(total, page_total):
+    """Keep the first reported search total; later pages may disagree."""
+    if total is None and page_total is not None:
+        return page_total
+    return total
+
+
 def _collect_candidates(labels, language, updated_after, pool=None):
     """Search with all labels OR'd (paging if needed) and fill the verify pool.
 
@@ -839,8 +846,7 @@ def _collect_candidates(labels, language, updated_after, pool=None):
             break
         last_items = items
         raw_count += len(items)
-        if total is None and page_total is not None:
-            total = page_total
+        total = _first_total(total, page_total)
         any_incomplete = any_incomplete or getattr(items, "incomplete", False)
         observed.extend(_pool_from_items(items, seen, pool_size + 1 - len(observed)))
         if len(items) < per_page:
@@ -1391,6 +1397,71 @@ def _resolve_discover_me(options, candidates):
         return options, True
 
 
+def _prepare_discover(options):
+    """Clamp and validate discover options; resolve labels and date floor."""
+    # A negative limit is meaningless; clamp to 0 (empty result) instead of
+    # letting ranked[:limit] silently drop the top candidates. This also
+    # covers the MCP discover_candidates path, which bypasses argparse.
+    limit = max(0, options.limit)
+    stop_after = None if options.stop_after is None else max(0, options.stop_after)
+    if options.allocation not in ("bandit", "recency"):
+        raise ValueError(
+            f"unknown allocation: {options.allocation!r} (expected 'bandit' or 'recency')"
+        )
+    labels = _resolve_labels(options)
+    if options.language is not None:
+        check_language(options.language)
+    _warn_pool_cap(options)
+    updated_after = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
+    return limit, stop_after, labels, updated_after
+
+
+def _collect_for_options(options, labels, updated_after):
+    """Collect candidates via the topic or label search path."""
+    if options.topic:
+        topic = options.topic.lower()
+        if options.pool is None:
+            return _collect_topic_candidates(labels, options.language, updated_after, topic)
+        return _collect_topic_candidates(
+            labels, options.language, updated_after, topic, pool=options.pool
+        )
+    if options.pool is None:
+        return _collect_candidates(labels, options.language, updated_after)
+    return _collect_candidates(labels, options.language, updated_after, pool=options.pool)
+
+
+def _maybe_budget_warnings(options, candidates, call_budget):
+    """Send rate-limit budget warnings when a callback is registered."""
+    if options.on_budget_warning is not None and candidates and not call_budget.exhausted():
+        snapshot = checks.rate_limit_snapshot()
+        for message in budget_warnings(
+            snapshot, candidates, options.mode, budget_calls=options.budget_calls
+        ):
+            options.on_budget_warning(message)
+
+
+def _early_skip(
+    candidates,
+    total,
+    search_limited,
+    search_errors,
+    call_budget,
+    limit,
+    stop_after,
+    budget_exhausted,
+):
+    """Skip-verification result when nothing may be verified, else None."""
+    if limit == 0 or stop_after == 0:
+        return _skip_verification(
+            candidates, total, search_limited, search_errors, call_budget.used, budget_exhausted
+        )
+    if budget_exhausted and not candidates:
+        return _skip_verification(
+            candidates, total, search_limited, search_errors, call_budget.used, True
+        )
+    return None
+
+
 def discover(options=None):
     """Search, verify, and rank contribution candidates.
 
@@ -1410,39 +1481,9 @@ def discover(options=None):
     """
     if options is None:
         options = DiscoverOptions()
-    # A negative limit is meaningless; clamp to 0 (empty result) instead of
-    # letting ranked[:limit] silently drop the top candidates. This also
-    # covers the MCP discover_candidates path, which bypasses argparse.
-    limit = max(0, options.limit)
-    stop_after = None if options.stop_after is None else max(0, options.stop_after)
-    if options.allocation not in ("bandit", "recency"):
-        raise ValueError(
-            f"unknown allocation: {options.allocation!r} (expected 'bandit' or 'recency')"
-        )
-    labels = _resolve_labels(options)
-    if options.language is not None:
-        check_language(options.language)
-    _warn_pool_cap(options)
-    updated_after = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
+    limit, stop_after, labels, updated_after = _prepare_discover(options)
     with checks.call_budget_scope(options.budget_calls) as call_budget:
-        if options.topic:
-            topic = options.topic.lower()
-            if options.pool is None:
-                candidates, searched, search_errors = _collect_topic_candidates(
-                    labels, options.language, updated_after, topic
-                )
-            else:
-                candidates, searched, search_errors = _collect_topic_candidates(
-                    labels, options.language, updated_after, topic, pool=options.pool
-                )
-        elif options.pool is None:
-            candidates, searched, search_errors = _collect_candidates(
-                labels, options.language, updated_after
-            )
-        else:
-            candidates, searched, search_errors = _collect_candidates(
-                labels, options.language, updated_after, pool=options.pool
-            )
+        candidates, searched, search_errors = _collect_for_options(options, labels, updated_after)
         if options.on_searched is not None and searched:
             options.on_searched(searched)
 
@@ -1453,20 +1494,19 @@ def discover(options=None):
         )
         if options.on_progress is not None:
             options.on_progress(0, total)
-        if limit == 0 or stop_after == 0:
-            return _skip_verification(
-                candidates, total, search_limited, search_errors, call_budget.used, budget_exhausted
-            )
-        if budget_exhausted and not candidates:
-            return _skip_verification(
-                candidates, total, search_limited, search_errors, call_budget.used, True
-            )
-        if options.on_budget_warning is not None and candidates and not call_budget.exhausted():
-            snapshot = checks.rate_limit_snapshot()
-            for message in budget_warnings(
-                snapshot, candidates, options.mode, budget_calls=options.budget_calls
-            ):
-                options.on_budget_warning(message)
+        early = _early_skip(
+            candidates,
+            total,
+            search_limited,
+            search_errors,
+            call_budget,
+            limit,
+            stop_after,
+            budget_exhausted,
+        )
+        if early is not None:
+            return early
+        _maybe_budget_warnings(options, candidates, call_budget)
         resolved_options, me_budget_hit = _resolve_discover_me(options, candidates)
         if me_budget_hit:
             return _skip_verification(
