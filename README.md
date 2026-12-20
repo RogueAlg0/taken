@@ -142,6 +142,12 @@ The opt-in REST transport (`TAKEN_TRANSPORT=httpx`) preserves both JSON
 objects and arrays, including empty listings. Response ETags are cached
 alongside either shape: after expiry, a `304 Not Modified` reuses the cached
 body and refreshes its TTL. The default subprocess transport is unchanged.
+So that a later run can revalidate them for free, entries with an ETag stay
+on disk for up to seven days after they were last fetched or revalidated;
+entries without one are removed after the hour. The cache therefore holds at
+most one small JSON file per distinct REST request made in the last seven
+days. The GraphQL modes and the subprocess transport write no ETags, so their
+entries still go after the hour.
 
 ## Discover mode
 
