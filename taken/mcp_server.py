@@ -151,6 +151,13 @@ def _error_payload(exc: Exception) -> dict[str, str]:
 _VERDICT_RANK = {GO: 0, CAUTION: 1, TAKEN: 2}
 
 
+def _with_optional_findings(row: dict, source: dict, include_findings: bool) -> dict:
+    """Attach `findings` to a tool result row only when requested and present."""
+    if include_findings and "findings" in source:
+        row["findings"] = source["findings"]
+    return row
+
+
 def _decay_thresholds(pr_idle_days=None, claim_silence_days=None, claim_silence_complex_days=None):
     """Stale-claim decay settings (issue #83) shared by the three MCP tools.
 
@@ -308,6 +315,13 @@ def scan_repo(
             "complex issue. Default: 14.",
         ),
     ] = None,
+    include_findings: Annotated[
+        bool,
+        Field(
+            description="Include the full `findings` dict in each result. "
+            "Set to false for a smaller summary-only payload. Default: true."
+        ),
+    ] = True,
     *,
     ctx: Context | None = None,
 ) -> dict:
@@ -318,7 +332,9 @@ def scan_repo(
     the GO targets; `summary` counts each verdict. Each result carries
     `friendly_labels` (first-time-contributor labels on the issue) and
     `welcoming` (repo-level signs contributions are welcome), so an agent
-    can prefer the safest issues to adopt.
+    can prefer the safest issues to adopt. Pass `include_findings=False`
+    to omit the full `findings` dict from each result while preserving
+    verdicts, markers, and truncation metadata.
 
     __ERROR_PAYLOAD_DOCS__
 
@@ -332,9 +348,17 @@ def scan_repo(
         claim_silence_days: stale-claim decay threshold for simple issues (default 7)
         claim_silence_complex_days: stale-claim decay threshold for complex issues
             (default 14)
+        include_findings: include the full `findings` dict in each result
+            (default True)
     """
     thresholds = _decay_thresholds(pr_idle_days, claim_silence_days, claim_silence_complex_days)
-    effective_parameters = {"limit": limit, "label": label, "me": me, "thresholds": thresholds}
+    effective_parameters = {
+        "limit": limit,
+        "label": label,
+        "me": me,
+        "thresholds": thresholds,
+        "include_findings": include_findings,
+    }
     try:
         issues = checks.list_open_issues(owner, repo, limit=limit, label=label)
         me_id = checks.resolve_me_id(me) if (me is not None and issues) else None
@@ -388,13 +412,17 @@ def scan_repo(
                     on_progress(completed, len(issues))
             # The _check_one payload already carries the markers; reuse
             # them instead of recomputing (issue #46).
-            by_index[index] = {
-                "target": payload["target"],
-                "verdict": payload["verdict"],
-                "reasons": payload["reasons"],
-                "friendly_labels": payload["friendly_labels"],
-                "welcoming": payload["welcoming"],
-            }
+            by_index[index] = _with_optional_findings(
+                {
+                    "target": payload["target"],
+                    "verdict": payload["verdict"],
+                    "reasons": payload["reasons"],
+                    "friendly_labels": payload["friendly_labels"],
+                    "welcoming": payload["welcoming"],
+                },
+                payload,
+                include_findings,
+            )
     results = [by_index[index] for index in range(len(issues))]
     results.sort(key=lambda r: _VERDICT_RANK.get(str(r.get("verdict") or ""), 3))
     summary = {GO: 0, CAUTION: 0, TAKEN: 0, "errors": 0}
@@ -471,6 +499,13 @@ def discover_candidates(
             "complex issue. Default: 14.",
         ),
     ] = None,
+    include_findings: Annotated[
+        bool,
+        Field(
+            description="Include the full `findings` dict in each result. "
+            "Set to false for a smaller summary-only payload. Default: true."
+        ),
+    ] = True,
     *,
     ctx: Context | None = None,
 ) -> dict:
@@ -481,7 +516,9 @@ def discover_candidates(
     carries `friendly_labels` (first-time-contributor labels on the issue)
     and `welcoming` (repo-level signs contributions are welcome). There is
     no top-level `target`: the search spans GitHub, so each result carries
-    its own.
+    its own. Pass `include_findings=False` to omit the full `findings`
+    dict from each result while preserving scores, markers, and
+    truncation metadata.
 
     __ERROR_PAYLOAD_DOCS__
 
@@ -496,6 +533,8 @@ def discover_candidates(
         claim_silence_days: stale-claim decay threshold for simple issues (default 7)
         claim_silence_complex_days: stale-claim decay threshold for complex issues
             (default 14)
+        include_findings: include the full `findings` dict in each result
+            (default True)
     """
     thresholds = _decay_thresholds(pr_idle_days, claim_silence_days, claim_silence_complex_days)
     effective_parameters = {
@@ -505,6 +544,7 @@ def discover_candidates(
         "min_contributors": min_contributors,
         "me": me,
         "thresholds": thresholds,
+        "include_findings": include_findings,
     }
     try:
         if label is not None:
@@ -534,15 +574,19 @@ def discover_candidates(
             for label, error in getattr(results, "search_errors", [])
         ],
         "results": [
-            {
-                "target": item["target"],
-                "score": item["score"],
-                "why": item["why"],
-                "verdict": item["verdict"],
-                "reasons": item["reasons"],
-                "friendly_labels": item["friendly_labels"],
-                "welcoming": item["welcoming"],
-            }
+            _with_optional_findings(
+                {
+                    "target": item["target"],
+                    "score": item["score"],
+                    "why": item["why"],
+                    "verdict": item["verdict"],
+                    "reasons": item["reasons"],
+                    "friendly_labels": item["friendly_labels"],
+                    "welcoming": item["welcoming"],
+                },
+                item,
+                include_findings,
+            )
             for item in results
         ],
         "budget": checks.budget_report(),
