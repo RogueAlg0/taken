@@ -132,6 +132,17 @@ def test_policy_disclosure_detected():
     assert verdict == "disclosure-required"
 
 
+def test_policy_security_disclosure_is_not_ai_disclosure():
+    text = "Please disclose security vulnerabilities by email, not in public issues."
+    assert classify_policy(text) == ("none-found", "")
+
+
+def test_policy_ai_disclosure_found_after_security_disclosure():
+    ai_line = "Disclose any use of AI tools in the pull request."
+    text = f"Please disclose security vulnerabilities by email.\n\n{ai_line}\n"
+    assert classify_policy(text) == ("disclosure-required", ai_line)
+
+
 def test_policy_none_found():
     verdict, snippet = classify_policy("Be kind. Write tests. Update the docs.")
     assert verdict == "none-found"
