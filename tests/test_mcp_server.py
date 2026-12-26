@@ -93,6 +93,8 @@ def test_server_registers_three_tools():
         "Your GitHub login; your own comments are ignored. Default: none."
     )
     assert scan_properties["me"]["default"] is None
+    assert scan_properties["include_findings"]["type"] == "boolean"
+    assert scan_properties["include_findings"]["default"] is True
     discover_properties = schemas["discover_candidates"]["properties"]
     assert discover_properties["limit"]["description"] == ("Max candidates to return. Default: 10.")
     assert discover_properties["limit"]["default"] == 10
@@ -128,6 +130,7 @@ def test_server_registers_three_tools():
         "Stale-claim decay: days one claim blocks as CAUTION on a complex issue. Default: 14."
     )
     assert discover_properties["claim_silence_complex_days"]["default"] is None
+    assert discover_properties["include_findings"] == scan_properties["include_findings"]
 
 
 def test_server_tool_descriptions_expand_shared_error_docs():
@@ -251,6 +254,7 @@ def test_scan_repo_reports_each_issue(faked):
         "label": None,
         "me": None,
         "thresholds": checks.default_thresholds(),
+        "include_findings": True,
     }
     by_target = {r["target"]: r["verdict"] for r in payload["results"]}
     assert by_target == {
@@ -267,6 +271,7 @@ def test_scan_repo_echoes_effective_default_parameters(faked):
         "label": None,
         "me": None,
         "thresholds": checks.default_thresholds(),
+        "include_findings": True,
     }
 
 
@@ -329,10 +334,67 @@ def test_scan_repo_error_dict(monkeypatch):
             "label": "help wanted",
             "me": "octocat",
             "thresholds": checks.default_thresholds(),
+            "include_findings": True,
         },
         "error": "repo gone",
         "error_code": "unknown",
     }
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"include_findings": True}])
+def test_scan_repo_includes_findings_when_enabled(faked, kwargs):
+    payload = scan_repo("octo", "repo", limit=10, **kwargs)
+    assert len(payload["results"]) == 3
+    assert payload["truncated"] is False
+    assert payload["considered"] == 3
+    assert payload["returned"] == 3
+    assert "budget" in payload
+    for result in payload["results"]:
+        assert isinstance(result["findings"], dict)
+        assert result["findings"]["target"] == result["target"]
+
+
+def test_scan_repo_omits_findings_when_disabled(monkeypatch):
+    monkeypatch.setattr(
+        checks,
+        "gh_api",
+        make_fake({1: "go", 2: "go", 3: "taken"}, labels_map={1: ["good first issue"]}),
+    )
+    payload = scan_repo("octo", "repo", limit=2, include_findings=False)
+    assert payload["target"] == "octo/repo"
+    assert payload["effective_parameters"]["include_findings"] is False
+    assert payload["truncated"] is True
+    assert payload["considered"] == 3
+    assert payload["returned"] == 2
+    assert payload["recommendations"] == ["octo/repo#1", "octo/repo#2"]
+    assert payload["summary"] == {"GO": 2, "CAUTION": 0, "TAKEN": 0, "errors": 0}
+    assert "budget" in payload
+    assert [r["target"] for r in payload["results"]] == ["octo/repo#1", "octo/repo#2"]
+    for result in payload["results"]:
+        assert "findings" not in result
+        assert result["verdict"] == "GO"
+        assert result["reasons"]
+        assert "friendly_labels" in result
+        assert result["welcoming"] == []
+    assert payload["results"][0]["friendly_labels"] == ["good first issue"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_flag"),
+    [({}, True), ({"include_findings": True}, True), ({"include_findings": False}, False)],
+)
+def test_scan_repo_empty_results_preserve_metadata(monkeypatch, kwargs, expected_flag):
+    monkeypatch.setattr(checks, "gh_api", make_fake({}))
+    payload = scan_repo("octo", "repo", **kwargs)
+    assert payload["target"] == "octo/repo"
+    assert payload["effective_parameters"]["include_findings"] is expected_flag
+    assert payload["results"] == []
+    assert payload["recommendations"] == []
+    assert payload["summary"] == {"GO": 0, "CAUTION": 0, "TAKEN": 0, "errors": 0}
+    assert payload["truncated"] is False
+    assert payload["considered"] == 0
+    assert payload["returned"] == 0
+    assert "budget" in payload
 
 
 def search_item(number):
@@ -364,6 +426,7 @@ def test_discover_candidates_verifies_and_ranks(monkeypatch):
         "min_contributors": 0,
         "me": None,
         "thresholds": checks.default_thresholds(),
+        "include_findings": True,
     }
     assert [r["target"] for r in payload["results"]] == ["octo/repo#1"]
     assert payload["results"][0]["verdict"] == "GO"
@@ -385,6 +448,7 @@ def test_discover_candidates_echoes_effective_default_parameters(monkeypatch):
         "min_contributors": 0,
         "me": None,
         "thresholds": checks.default_thresholds(),
+        "include_findings": True,
     }
 
 
@@ -408,6 +472,7 @@ def test_discover_candidates_error_echoes_effective_parameters(monkeypatch):
             "min_contributors": 50,
             "me": "octocat",
             "thresholds": checks.default_thresholds(),
+            "include_findings": True,
         },
         "error": "search unavailable",
         "error_code": "unknown",
@@ -428,6 +493,82 @@ def test_discover_candidates_carries_friendly_and_welcoming(monkeypatch):
     result = payload["results"][0]
     assert result["friendly_labels"] == ["good first issue"]
     assert result["welcoming"] == []
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"include_findings": True}])
+def test_discover_candidates_includes_findings_when_enabled(monkeypatch, kwargs):
+    items = [search_item(1), search_item(2)]
+    base = make_fake({1: "go", 2: "go"}, labels_map={1: ["good first issue"]})
+
+    def fake(endpoint, params=None):
+        if endpoint == "search/issues":
+            return {"total_count": 2, "incomplete_results": False, "items": items}
+        return base(endpoint, params)
+
+    monkeypatch.setattr(checks, "gh_api", fake)
+    payload = discover_candidates(limit=5, label="good first issue", **kwargs)
+    assert payload["effective_parameters"]["include_findings"] is True
+    assert payload["truncated"] is False
+    assert payload["considered"] == 2
+    assert payload["returned"] == 2
+    assert payload["verified"] == 2
+    assert payload["search_errors"] == []
+    assert "budget" in payload
+    assert len(payload["results"]) == 2
+    for result in payload["results"]:
+        assert isinstance(result["findings"], dict)
+        assert result["findings"]["target"] == result["target"]
+
+
+def test_discover_candidates_omits_findings_when_disabled(monkeypatch):
+    items = [search_item(1), search_item(2), search_item(3)]
+    base = make_fake({1: "go", 2: "go", 3: "go"}, labels_map={1: ["good first issue"]})
+
+    def fake(endpoint, params=None):
+        if endpoint == "search/issues":
+            return {"total_count": 5, "incomplete_results": False, "items": items}
+        return base(endpoint, params)
+
+    monkeypatch.setattr(checks, "gh_api", fake)
+    payload = discover_candidates(limit=2, label="good first issue", include_findings=False)
+    assert payload["effective_parameters"]["include_findings"] is False
+    assert payload["truncated"] is True
+    assert payload["considered"] == 3
+    assert payload["returned"] == 2
+    assert "verified" in payload
+    assert payload["search_errors"] == []
+    assert "budget" in payload
+    assert len(payload["results"]) == 2
+    for result in payload["results"]:
+        assert "findings" not in result
+        assert result["verdict"] == "GO"
+        assert result["score"] >= 0
+        assert "why" in result
+        assert result["reasons"]
+        assert "friendly_labels" in result
+        assert result["welcoming"] == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_flag"),
+    [({}, True), ({"include_findings": True}, True), ({"include_findings": False}, False)],
+)
+def test_discover_candidates_empty_results_preserve_metadata(monkeypatch, kwargs, expected_flag):
+    def fake(endpoint, params=None):
+        if endpoint == "search/issues":
+            return {"total_count": 0, "incomplete_results": False, "items": []}
+        raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+    monkeypatch.setattr(checks, "gh_api", fake)
+    payload = discover_candidates(limit=5, label="good first issue", **kwargs)
+    assert payload["effective_parameters"]["include_findings"] is expected_flag
+    assert payload["results"] == []
+    assert payload["search_errors"] == []
+    assert payload["truncated"] is False
+    assert payload["considered"] == 0
+    assert payload["returned"] == 0
+    assert payload["verified"] == 0
+    assert "budget" in payload
 
 
 def _block_mcp_import(monkeypatch):
