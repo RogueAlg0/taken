@@ -1,10 +1,9 @@
 """Read-only GitHub checks used by taken.
 
-REST access goes through the `gh` CLI by default (TAKEN_TRANSPORT=httpx
-selects the in-process httpx transport instead), so the tool uses the
-invoker's own authentication and never sees, stores, or handles any raw
-token: the httpx path authenticates with an in-process surrogate that the
-egress proxy swaps for the real credential.
+REST access uses the invoker's own authentication. A token in GH_TOKEN or
+GITHUB_TOKEN goes over the in-process httpx transport (taken/transport.py),
+held in memory only; without one, calls shell out to the `gh` CLI and taken
+never sees a token. TAKEN_TRANSPORT overrides the choice.
 """
 
 import base64
@@ -306,25 +305,46 @@ def _rate_limit_epoch_to_iso(epoch):
         return None
 
 
+def _probes_use_httpx():
+    """True when _probe goes over httpx: it is selected and can authenticate."""
+    return transport.use_httpx() and transport.has_credential()
+
+
+def _probe(endpoint):
+    """GET an endpoint outside the cache and the retry loop; None on failure.
+
+    For the identity and rate-limit probes, whose endpoints are literals.
+    Transport and subprocess errors propagate; both callers treat them as
+    "unavailable".
+    """
+    if _probes_use_httpx():
+        status, body, _headers = transport.api_get(endpoint, timeout=API_TIMEOUT)
+        return body if status == 200 else None
+    proc = subprocess.run(
+        ["gh", "api", endpoint], capture_output=True, text=True, timeout=API_TIMEOUT
+    )
+    return (proc.stdout or "") if proc.returncode == 0 else None
+
+
 def rate_limit_snapshot() -> dict[str, Any] | None:
     """Best-effort GitHub rate-limit state for --debug and the discover preflight.
 
-    Runs `gh api rate_limit` outside the response cache (caching would freeze
-    the numbers) but records the call under the "rate_limit" endpoint so the
+    Reads `rate_limit` outside the response cache (caching would freeze the
+    numbers) but records the call under the "rate_limit" endpoint so the
     totals stay honest. Never raises: returns None when unavailable.
     """
     try:
-        _acquire_call_budget()
+        if not _probes_use_httpx():
+            # On httpx the transport's request hook does both.
+            _acquire_call_budget()
+            record_api_call("rate_limit")
         start = time.perf_counter()
-        record_api_call("rate_limit")
-        proc = subprocess.run(
-            ["gh", "api", "rate_limit"], capture_output=True, text=True, timeout=API_TIMEOUT
-        )
+        body = _probe("rate_limit")
         record_phase("rest", time.perf_counter() - start)
-        if proc.returncode != 0:
+        if body is None:
             return None
-        record_bytes(len((proc.stdout or "").encode("utf-8")))
-        resources = (json.loads(proc.stdout or "{}") or {}).get("resources") or {}
+        record_bytes(len(body.encode("utf-8")))
+        resources = (json.loads(body or "{}") or {}).get("resources") or {}
         core = resources.get("core") or {}
         search = resources.get("search") or {}
         graphql = resources.get("graphql") or {}
@@ -557,6 +577,17 @@ def _refund_call_budget() -> None:
     budget_obj = _CALL_BUDGET_VAR.get()
     if budget_obj is not None:
         budget_obj.refund()
+
+
+@contextlib.contextmanager
+def _uncounted(endpoint: str):
+    """Keep an httpx call to `endpoint` out of the call budget and the totals."""
+    token = _CALL_BUDGET_VAR.set(None)
+    try:
+        yield
+    finally:
+        _CALL_BUDGET_VAR.reset(token)
+        _unrecord_api_call(endpoint)
 
 
 def _on_transport_request(endpoint: str) -> None:
@@ -820,13 +851,15 @@ def resolve_me_id(me):
 
 
 def _github_identity():
-    """Return the authenticated `gh` numeric user ID, memoized with a short TTL.
+    """Return the authenticated numeric user ID, memoized with a short TTL.
 
     Cache entries are namespaced by numeric user ID so that account renames
     keep cache continuity while switching identities (`gh auth switch`, or a
     shared TAKEN_CACHE_DIR on a shared machine) cannot serve one identity's
     cached data to another. Returns None when the numeric ID cannot be
-    determined; callers fail closed in that case.
+    determined; callers fail closed in that case. The GITHUB_TOKEN of a
+    GitHub Actions job ends there too: it belongs to an app, not a user, and
+    cannot read `user`.
     """
     global _IDENTITY, _IDENTITY_LOGIN, _IDENTITY_FETCHED, _IDENTITY_FETCHED_AT
     now = time.monotonic()
@@ -840,14 +873,12 @@ def _github_identity():
     _IDENTITY = None
     _IDENTITY_LOGIN = None
     try:
-        proc = subprocess.run(
-            ["gh", "api", "user"],
-            capture_output=True,
-            text=True,
-            timeout=API_TIMEOUT,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            data = json.loads(proc.stdout)
+        # Uncounted on both transports: a run whose call budget is spent
+        # must not lose its identity, and with it the cache.
+        with _uncounted("user"):
+            body = _probe("user")
+        if body:
+            data = json.loads(body)
             uid = _user_id(data)
             if uid is not None:
                 _IDENTITY = uid
@@ -1252,6 +1283,24 @@ def _rate_limit_message(endpoint, err):
     )
 
 
+# `gh` exits with this code when it has no login and no token to use.
+_GH_EXIT_NOT_LOGGED_IN = 4
+
+
+def _no_auth_message():
+    """Say how to authenticate, for when `gh` is needed but not usable."""
+    if transport.env_token() is not None:
+        # Only an explicit TAKEN_TRANSPORT gets here with a token set.
+        return (
+            "the `gh` CLI is not installed or not on PATH, and TAKEN_TRANSPORT asks for it; "
+            "unset TAKEN_TRANSPORT to use the token from the environment"
+        )
+    return (
+        "no GitHub authentication found: set GH_TOKEN (or GITHUB_TOKEN) to a token, "
+        "or install the `gh` CLI (https://cli.github.com) and run `gh auth login`"
+    )
+
+
 def _gh_api_attempt(cmd, endpoint):
     """Run one `gh api` subprocess attempt; return the completed process.
 
@@ -1271,7 +1320,7 @@ def _gh_api_attempt(cmd, endpoint):
         record_phase("rest", time.perf_counter() - rest_start)
         return proc
     except FileNotFoundError:
-        raise TakenError("the `gh` CLI is not installed or not on PATH") from None
+        raise TakenError(_no_auth_message()) from None
     except subprocess.TimeoutExpired:
         raise TakenError(f"`gh api {endpoint}` timed out after {API_TIMEOUT}s") from None
 
@@ -1299,6 +1348,8 @@ def _gh_api_maybe_retry(endpoint, proc, attempt):
     first: a throttled response may cite numeric IDs (e.g. installation
     40412) that must not be misread as HTTP 404 below.
     """
+    if proc.returncode == _GH_EXIT_NOT_LOGGED_IN:
+        raise TakenError(_no_auth_message())
     err = (proc.stderr or "").strip()
     if _is_rate_limited(err):
         attempt += 1
@@ -1352,12 +1403,11 @@ def _gh_api_run(cmd, endpoint, paced):
 def gh_api(endpoint, params=None):
     """GET a GitHub API endpoint and return parsed JSON.
 
-    The transport is selected by TAKEN_TRANSPORT: "httpx" uses the
-    persistent in-process client (taken/transport.py); anything else uses
-    one `gh api` subprocess per call, the historical path and the default
-    until the httpx soak completes. The httpx path falls back to the
-    subprocess path when no credential is available, so environments
-    without auth keep working unchanged.
+    transport.use_httpx() picks the transport: with a token in the
+    environment (or TAKEN_TRANSPORT=httpx) the persistent in-process client
+    in taken/transport.py, otherwise one `gh api` subprocess per call. The
+    httpx path falls back to the subprocess path when no credential is
+    available.
 
     On the httpx path, a TTL-expired cache entry that carries an ETag is
     revalidated with a conditional GET (If-None-Match) instead of a full

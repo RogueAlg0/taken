@@ -28,8 +28,9 @@ drift between fetch paths.
 - `taken/cli.py` - argument parsing, output formatting (human and
   `--json`), and the run modes: single issue, batch (multiple targets),
   `--discover`, `--clear-cache`. Entry point for the `taken` command.
-- `taken/checks.py` - the REST fetch layer (the largest module). It wraps
-  `gh api`, owns the cache, paces search requests, retries on rate limits,
+- `taken/checks.py` - the REST fetch layer (the largest module). It calls
+  `taken/transport.py` when a token is set in the environment and `gh api`
+  otherwise, owns the cache, paces search requests, retries on rate limits,
   and builds findings: `check_issue`, `check_timeline`, `fetch_comments` /
   `find_claimant_hits`, `check_ai_policy` / `classify_policy`,
   `check_repo_health` / `count_recent_contributors`. `run_checks` runs them
@@ -61,10 +62,12 @@ These are load-bearing. Do not break them without discussion.
 
 - **Read-only against GitHub.** `taken` only issues GETs. It never creates,
   edits, or closes anything. There is no write path to remove.
-- **No tokens in-process.** API calls shell out to `gh api` with the
-  invoker's own auth; `taken` never sees a token. The one exception is
-  `--persistent-session`, which holds the token from `gh auth token` in
-  memory only, never on disk or in logs.
+- **Tokens stay in memory.** A token in `GH_TOKEN` / `GITHUB_TOKEN` is sent
+  to `api.github.com` in the `Authorization` header and goes nowhere else:
+  never on disk, in logs or in error messages. Without one, API calls shell
+  out to `gh api` with the invoker's own auth and `taken` never sees a token;
+  the one exception is `--persistent-session`, which holds the token from
+  `gh auth token` under the same rule.
 - **Fail closed.** A scan that stopped early (page cap reached), a cache
   that cannot be read, or missing evidence downgrades toward CAUTION, never
   toward GO on thinner proof.

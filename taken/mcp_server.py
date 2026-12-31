@@ -186,8 +186,9 @@ def check_issue(
     persistent_session: Annotated[
         bool,
         Field(
-            description="Force the persistent-session GraphQL path; token from "
-            "`gh auth token` held in memory only. Default: automatic from auth state."
+            description="Force the persistent-session GraphQL path; token from GH_TOKEN, "
+            "GITHUB_TOKEN or `gh auth token`, held in memory only. "
+            "Default: automatic from auth state."
         ),
     ] = False,
     pr_idle_days: Annotated[

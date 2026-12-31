@@ -295,7 +295,8 @@ def build_parser():
         "--persistent-session",
         action="store_true",
         help="GraphQL over one persistent HTTPS connection for the process; "
-        "token from `gh auth token` is held in memory only. Opt-in "
+        "the token (GH_TOKEN, GITHUB_TOKEN or `gh auth token`) is held in "
+        "memory only. The default when a token is set, otherwise opt-in "
         "(or TAKEN_PERSISTENT_SESSION=1); --rest still wins.",
     )
     parser.add_argument(
@@ -709,7 +710,7 @@ def _report_no_candidates(results):
         # this for a healthy empty result.
         print(
             f"no candidates passed verification: all {total} errored "
-            "(check `gh auth status` and your network connection)",
+            "(check your GH_TOKEN or `gh auth status`, and your network connection)",
             file=sys.stderr,
         )
         return 3

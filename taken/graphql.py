@@ -7,15 +7,17 @@ Produces the exact same findings-dict shape as ``checks.run_checks`` so
   subprocess. Same auth model as the REST path: taken never sees tokens.
 - ``"persistent"``: the same query over one persistent HTTPS keep-alive
   connection held for the process lifetime. The token comes from
-  ``gh auth token`` once at startup, is held in memory only, and is never
-  logged or written to disk. Explicit opt-in only.
+  ``GH_TOKEN``/``GITHUB_TOKEN``, else from ``gh auth token``, once at
+  startup, is held in memory only, and is never logged or written to disk.
+  Used when a token is set in the environment, otherwise explicit opt-in.
 - ``"httpx"``: the same query POSTed through taken/transport.py's
   persistent pooled httpx client (phase 3 of the httpx migration):
   surrogate auth, shared token-bucket pacing, and points-based
   preemptive backoff from each response's rateLimit block. Explicit
   opt-in via ``TAKEN_GRAPHQL_TRANSPORT=httpx``.
 
-GraphQL is the default for authenticated invokers (``gh`` logged in);
+GraphQL is the default for authenticated invokers (a user token in the
+environment, or ``gh`` logged in);
 REST remains the default for anonymous use and is always available as an
 escape hatch (``--rest`` / ``TAKEN_REST=1``) and as the automatic fallback
 when the GraphQL transport fails for a check.
@@ -229,11 +231,10 @@ query RepoStages(
 
 
 def _is_authenticated():
-    """True when the invoker is logged in to GitHub via `gh`.
+    """True when the invoker's token or `gh` login belongs to a GitHub user.
 
-    Reuses the memoized identity probe from checks, so this costs one
-    subprocess per process at most. A failed probe means unauthenticated,
-    and REST stays the safe default.
+    Reuses the memoized identity probe from checks. A failed probe means
+    unauthenticated, and REST stays the safe default.
     """
     try:
         return checks._github_identity() is not None
@@ -252,6 +253,17 @@ def use_httpx_graphql():
     return os.environ.get("TAKEN_GRAPHQL_TRANSPORT", "").strip().lower() == "httpx"
 
 
+def _graphql_pipe():
+    """The GraphQL transport to use when the caller did not name one.
+
+    Follows the REST choice: with a token in the environment that is the
+    persistent session, which needs no `gh`; otherwise the `gh` subprocess.
+    """
+    if transport.env_token() is not None and transport.use_httpx():
+        return "persistent"
+    return "graphql"
+
+
 def fetch_mode(args=None):
     """Resolve which fetch path to use: "rest" | "graphql" | "persistent" | "httpx".
 
@@ -265,8 +277,11 @@ def fetch_mode(args=None):
     3. explicit httpx GraphQL (``TAKEN_GRAPHQL_TRANSPORT=httpx``): upgrades
        the GraphQL choice to the httpx transport
     4. explicit graphql (``--graphql`` / ``TAKEN_GRAPHQL=1``)
-    5. authenticated invoker -> ``"graphql"`` (the default for logged-in users)
+    5. authenticated invoker -> GraphQL (the default for logged-in users)
     6. otherwise ``"rest"`` (the anonymous / console tier stays on REST)
+
+    4 and 5 mean ``"persistent"`` with a token in the environment and
+    ``"graphql"`` (the `gh` subprocess) without one; see _graphql_pipe.
 
     This is the single place that maps "what the caller asked for" to a
     transport, so a future budget tier can pick the pipe here.
@@ -281,9 +296,9 @@ def fetch_mode(args=None):
     if use_httpx_graphql():
         return "httpx"
     if flag_graphql or os.environ.get("TAKEN_GRAPHQL") == "1":
-        return "graphql"
+        return _graphql_pipe()
     if _is_authenticated():
-        return "graphql"
+        return _graphql_pipe()
     return "rest"
 
 
@@ -372,7 +387,7 @@ def _run_gql_attempt(cmd):
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GRAPHQL_TIMEOUT)
         checks.record_phase("graphql", time.perf_counter() - gql_start)
     except FileNotFoundError:
-        raise checks.TakenError("the `gh` CLI is not installed or not on PATH") from None
+        raise checks.TakenError(checks._no_auth_message()) from None
     except subprocess.TimeoutExpired:
         raise checks.TakenError(f"`gh api graphql` timed out after {GRAPHQL_TIMEOUT}s") from None
     checks.record_bytes(len((proc.stdout or "").encode("utf-8")))
@@ -518,6 +533,11 @@ def _gh_auth_token():
     return token
 
 
+def _session_token():
+    """The persistent session's token: the environment's, else gh's."""
+    return transport.env_token() or _gh_auth_token()
+
+
 class _ConnectionLost(Exception):
     """Internal: the keep-alive connection died; safe to reconnect and retry."""
 
@@ -525,13 +545,13 @@ class _ConnectionLost(Exception):
 class PersistentGraphQLSession:
     """GraphQL over one persistent HTTPS keep-alive connection (path C).
 
-    The token is obtained from ``token_provider`` (default: ``gh auth
-    token``) exactly once, held in memory only, and never logged or
-    written to disk. Only the response bodies go through the cache.
+    The token is obtained from ``token_provider`` (default:
+    ``_session_token``) exactly once, held in memory only, and never logged
+    or written to disk. Only the response bodies go through the cache.
     """
 
     def __init__(self, token_provider: Callable[[], str] | None = None):
-        self._token_provider = token_provider or _gh_auth_token
+        self._token_provider = token_provider or _session_token
         self._token: str | None = None
         self._conn: http.client.HTTPSConnection | None = None
         self.calls = 0  # introspection hook for tests/smoke runs
@@ -710,7 +730,7 @@ def thread_session():
     ``get_session()`` shares a single keep-alive connection, which is not
     safe to use from pool worker threads; each thread keeps its own
     session (and its own connection) instead. The token is still read once
-    per thread from ``gh auth token`` and held in memory only. Sessions
+    per thread (see ``_session_token``) and held in memory only. Sessions
     still alive at exit are closed by ``_close_persistent_sessions``.
     """
     session = getattr(_thread_state, "graphql_session", None)

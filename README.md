@@ -33,10 +33,21 @@ evidence cited.
 ## Requirements
 
 - Python 3.10 or newer
-- The [GitHub CLI](https://cli.github.com/) (`gh`), authenticated
+- GitHub authentication, one of:
+  - a token in `GH_TOKEN` (or `GITHUB_TOKEN`), which suits CI, containers and
+    MCP hosts; public repositories need no extra scopes
+  - the [GitHub CLI](https://cli.github.com/) (`gh`), logged in with
+    `gh auth login`
 
-`taken?` only makes read-only API calls through your own `gh` login. It never
-sees or stores tokens, and it never writes anything to GitHub.
+A token in the environment wins over the `gh` login, as it does in `gh`
+itself. `taken?` sends it only to `api.github.com`, keeps it in memory, and
+never logs it or writes it to disk. Without one, API calls go through `gh` and
+`taken?` does not see your token, except with `--persistent-session`. Either
+way it only reads: it never writes anything to GitHub.
+
+The `GITHUB_TOKEN` of a GitHub Actions job works, but it does not belong to a
+user, so `taken?` treats that run as anonymous: smaller scans and no response
+cache. Use a personal access token in `GH_TOKEN` to get the full limits.
 
 ## Install
 
@@ -71,7 +82,7 @@ cannot count as claims. It looks for phrases in other comments and prints
 the evidence so you can judge for yourself.
 
 Exit codes: 0 means GO, 1 means TAKEN, 2 means CAUTION, 3 means something
-broke (bad target or flag, no `gh`, API error).
+broke (bad target or flag, no authentication, API error).
 
 A pull request number is an invalid issue target: it returns an error
 (exit 3 in the CLI), without a contribution verdict.
@@ -138,10 +149,12 @@ A bare `owner/repo` scans the repo automatically: its open issues
 API responses are cached for one hour in `~/.cache/taken`
 (override with `TAKEN_CACHE_DIR`), so repeated scans stay cheap.
 
-The opt-in REST transport (`TAKEN_TRANSPORT=httpx`) preserves both JSON
-objects and arrays, including empty listings. Response ETags are cached
-alongside either shape: after expiry, a `304 Not Modified` reuses the cached
-body and refreshes its TTL. The default subprocess transport is unchanged.
+With a token in the environment, REST calls use an in-process HTTP client
+instead of one `gh` process per call. `TAKEN_TRANSPORT=httpx` selects that
+client explicitly, and `TAKEN_TRANSPORT=subprocess` goes back to `gh`. The
+client preserves both JSON objects and arrays, including empty listings.
+Response ETags are cached alongside either shape: after expiry, a
+`304 Not Modified` reuses the cached body and refreshes its TTL.
 So that a later run can revalidate them for free, entries with an ETag stay
 on disk for up to seven days after they were last fetched or revalidated;
 entries without one are removed after the hour. The cache therefore holds at
@@ -181,17 +194,17 @@ starred repos come first. That is one repository search plus two issue
 searches, paced like every other search. The topic is matched in lowercase,
 like GitHub does.
 
-For logged-in users (`gh auth login`), `--pool N` widens the candidate pool
-beyond the default 80 (paginating search results when `N > 100`, capped at
-GitHub's 1,000-result search ceiling with a warning), `--labels` takes
-comma-separated labels OR'd in the search query, `--stop-after N` stops once
-`N` GO candidates are ranked, and `--budget-calls N` enforces a hard API call
-cap (continuing zero-cost cached candidates and returning partial ranked results
-when reached). Logged-in runs also use two-phase verification in both GraphQL
-and `--rest` modes (checking issue, labels, linked PRs, and claimants before
-repo health and AI policy), while anonymous callers keep the 40-candidate cap
-and single-phase behavior. Every run reports verified count, API calls spent
-(matching `budget_line()`), and GO count to stderr.
+For logged-in users (`gh auth login` or a user token), `--pool N` widens the
+candidate pool beyond the default 80 (paginating search results when `N > 100`,
+capped at GitHub's 1,000-result search ceiling with a warning), `--labels`
+takes comma-separated labels OR'd in the search query, `--stop-after N` stops
+once `N` GO candidates are ranked, and `--budget-calls N` enforces a hard API
+call cap (continuing zero-cost cached candidates and returning partial ranked
+results when reached). Logged-in runs also use two-phase verification in both
+GraphQL and `--rest` modes (checking issue, labels, linked PRs, and claimants
+before repo health and AI policy), while anonymous callers keep the
+40-candidate cap and single-phase behavior. Every run reports verified count,
+API calls spent (matching `budget_line()`), and GO count to stderr.
 
 Before verifying, discover checks your rate limit. When the pool may need more
 calls than you have left, it prints a warning to stderr with the estimate, the
@@ -201,8 +214,8 @@ bound, and early stop usually spends less.
 ## MCP server
 
 `taken` also ships as an MCP server, so coding agents can check issues with a
-tool call instead of shelling out to the CLI. Same setup: `gh` installed and
-authenticated, read-only API calls through your own login.
+tool call instead of shelling out to the CLI. Same setup: `GH_TOKEN` in the
+server's environment or a logged-in `gh`, read-only API calls either way.
 
     uvx --from "taken-gh[mcp]" taken-mcp
 

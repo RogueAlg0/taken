@@ -217,7 +217,7 @@ def _thread_graphql_session():
     graphql.get_session() shares a single keep-alive connection, which is
     not safe to use from the pool's worker threads; each thread keeps its
     own session (and its own connection) instead. The token is still read
-    once per thread from `gh auth token` and held in memory only.
+    once per thread and held in memory only.
     """
     return graphql.thread_session()
 
@@ -1380,7 +1380,7 @@ def _warn_pool_cap(options):
     if not budget.is_authenticated() and options.pool > tier_pool:
         options.on_budget_warning(
             f"pool size {options.pool} capped at {tier_pool} on anonymous tier; "
-            "run `gh auth login` to widen"
+            "run `gh auth login` or set GH_TOKEN to widen"
         )
     elif budget.is_authenticated() and options.pool > SEARCH_MAX_RESULTS:
         options.on_budget_warning(
