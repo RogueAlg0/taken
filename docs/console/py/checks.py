@@ -401,7 +401,6 @@ BAN_PHRASES = [
 DISCLOSURE_PHRASES = [
     "assisted-by",
     "ai-assisted",
-    "generative ai",
 ]
 
 # "disclose" alone usually means reporting a vulnerability, so it only counts
@@ -409,6 +408,13 @@ DISCLOSURE_PHRASES = [
 AI_CONTEXT_RE = re.compile(
     r"\b(?:ai|artificial intelligence|genai|llms?|language models?"
     r"|chatgpt|claude|copilot|gemini)\b",
+    re.IGNORECASE,
+)
+
+# "generative ai" alone can appear in welcoming or "built without" statements,
+# so it only counts as a disclosure policy when paired with disclosure wording.
+DISCLOSURE_CONTEXT_RE = re.compile(
+    r"\b(?:disclos\w*|declar\w*|stat(?:e|ed|es|ing)|label(?:s|ed|led|ing|ling)?)\b",
     re.IGNORECASE,
 )
 
@@ -2085,7 +2091,10 @@ def classify_policy(text):
         if snippet:
             return "disclosure-required", snippet
     for line in text.splitlines():
-        if "disclose" in line.lower() and AI_CONTEXT_RE.search(line):
+        lower = line.lower()
+        if "disclose" in lower and AI_CONTEXT_RE.search(line):
+            return "disclosure-required", line.strip()[:160]
+        if "generative ai" in lower and DISCLOSURE_CONTEXT_RE.search(line):
             return "disclosure-required", line.strip()[:160]
     return "none-found", ""
 
