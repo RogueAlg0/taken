@@ -153,3 +153,17 @@ def test_policy_ban_wins_over_disclosure():
     text = "We do not accept AI-generated contributions per the Generative AI Policy."
     verdict, _ = classify_policy(text)
     assert verdict == "ban"
+
+
+def test_policy_generative_ai_without_disclosure_is_none_found():
+    assert classify_policy("Generative AI tools are welcome here.") == ("none-found", "")
+    assert classify_policy("This project was built without generative AI.") == ("none-found", "")
+
+
+def test_policy_generative_ai_with_disclosure_wording_detected():
+    disclose_line = "Please disclose any generative AI use in your PR."
+    assert classify_policy(disclose_line) == ("disclosure-required", disclose_line)
+    declare_line = "Generative AI assistance must be declared."
+    assert classify_policy(declare_line) == ("disclosure-required", declare_line)
+    label_line = "Generative AI contributions must be labeled."
+    assert classify_policy(label_line) == ("disclosure-required", label_line)
