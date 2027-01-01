@@ -60,6 +60,21 @@ def test_parse_target_kinds():
         "repo",
         123,
     )
+    assert parse_target("https://github.com/octo/repo/issues/123#issuecomment-456") == (
+        "issue",
+        "octo",
+        "repo",
+        123,
+    )
+    assert parse_target("https://github.com/octo/repo/issues/123?foo=bar") == (
+        "issue",
+        "octo",
+        "repo",
+        123,
+    )
+    assert parse_target("https://github.com/octo/repo") == ("repo", "octo", "repo", None)
+    assert parse_target("https://github.com/octo/repo/") == ("repo", "octo", "repo", None)
+    assert parse_target("https://github.com/octo/repo/pull/123") is None
     assert parse_target("octo/repo") == ("repo", "octo", "repo", None)
     assert parse_target("not a target") is None
 
