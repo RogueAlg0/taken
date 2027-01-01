@@ -96,10 +96,10 @@ computed in your browser via GitHub's public API. No login, no install.
 <code data-cmd="taken --discover --limit 3">taken --discover --limit 3</code> (live)</p>
 
 <h2>Install</h2>
-<p>You need Python 3.10+ and the <a href="https://cli.github.com/">GitHub CLI</a>
-(<code>gh</code>), authenticated. <code>taken?</code> only makes read-only API
-calls through your own <code>gh</code> login. It never sees or stores tokens,
-and it never writes anything to GitHub.</p>
+<p>You need Python 3.10+ and either a token in <code>GH_TOKEN</code> or the
+<a href="https://cli.github.com/">GitHub CLI</a> (<code>gh</code>), logged in.
+<code>taken?</code> only makes read-only API calls with your own credentials.
+It never stores a token, and it never writes anything to GitHub.</p>
 <pre><code>uv tool install taken-gh
 taken owner/repo#123</code></pre>
 

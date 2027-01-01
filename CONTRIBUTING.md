@@ -17,9 +17,9 @@ are welcome.
 
 1. Fork the repo and clone your fork.
 2. `uv sync` to set up the environment (Python 3.10+).
-3. Install the [GitHub CLI](https://cli.github.com/) and run `gh auth login`.
-   taken shells out to `gh api` with your own credentials, so the tool cannot
-   do anything you could not do yourself.
+3. Install the [GitHub CLI](https://cli.github.com/) and run `gh auth login`,
+   or set `GH_TOKEN`. taken calls the API with your own credentials, so the
+   tool cannot do anything you could not do yourself.
 4. `uv run taken --help` to see it working.
 5. Read [ARCHITECTURE.md](ARCHITECTURE.md) for the module map and the
    invariants to keep intact.

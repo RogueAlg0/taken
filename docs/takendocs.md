@@ -99,9 +99,10 @@ options:
                         GitHub; escape hatch for the GraphQL default (or
                         TAKEN_REST=1).
   --persistent-session  GraphQL over one persistent HTTPS connection for the
-                        process; token from `gh auth token` is held in memory
-                        only. Opt-in (or TAKEN_PERSISTENT_SESSION=1); --rest
-                        still wins.
+                        process; the token (GH_TOKEN, GITHUB_TOKEN or `gh auth
+                        token`) is held in memory only. The default when a
+                        token is set, otherwise opt-in (or
+                        TAKEN_PERSISTENT_SESSION=1); --rest still wins.
   --pr-idle-days N      stale-claim decay: an open linked PR with no activity
                         for longer than N days weakens from TAKEN to CAUTION
                         (default: 90).

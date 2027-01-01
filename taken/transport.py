@@ -7,17 +7,17 @@ sends If-None-Match and surfaces 304 Not Modified for the caller
 (taken/checks.py) to resolve against its response cache. Phase 3 adds
 GraphQL: api_graphql POSTs queries through the same persistent client,
 with points-based preemptive backoff read from each response's rateLimit
-block. taken keeps its
-"never sees raw tokens" posture: authentication resolves once per process
-to an in-process surrogate that the egress proxy swaps for the real
-credential, exactly as the `gh` shim does today. The surrogate lives in
-memory only; it is never logged, never persisted.
+block. The credential is a broker surrogate that the egress proxy swaps
+for the real one, or the token the invoker put in GH_TOKEN/GITHUB_TOKEN.
+Either lives in memory only; it is never logged, never persisted.
 
-Selection: TAKEN_TRANSPORT=httpx opts into this transport. Anything else
-(including unset) keeps the historical subprocess path while the soak
-runs. When httpx is selected but no credential is available, api_get
-raises TransportAuthError and the caller falls back to the subprocess
-path: degraded, not dead.
+Selection: a token in GH_TOKEN/GITHUB_TOKEN selects this transport, so
+taken works without the `gh` CLI (issue #80). TAKEN_TRANSPORT overrides
+that both ways: "httpx" opts in without a token, any other value keeps
+the subprocess path. With neither set the subprocess path is used. When
+httpx is selected but no credential is available, api_get raises
+TransportAuthError and the caller falls back to the subprocess path:
+degraded, not dead.
 
 Pacing: every request first goes through the shared token-bucket pacer
 when one is configured (TAKEN_THROTTLE_BIN_DIR), so old and new
@@ -29,6 +29,7 @@ sleeps preemptively when the budget is nearly spent.
 import atexit
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -84,14 +85,35 @@ class TransportRateLimited(TransportError):
         super().__init__(f"rate limit budget exhausted{when}")
 
 
-def use_httpx():
-    """True when TAKEN_TRANSPORT selects the httpx transport.
+_TOKEN_RE = re.compile(r"[\x21-\x7e]+")
 
-    Opt-in during the soak: only the explicit value "httpx" (any case)
-    enables it. Anything else, including unset, keeps the historical
-    subprocess path, which is the safe direction for a typo'd value.
+
+def env_token():
+    """The token in GH_TOKEN, then GITHUB_TOKEN; None when neither holds one.
+
+    Surrounding whitespace is dropped. A value that is still not plain
+    visible ASCII is ignored: it cannot go in a header, and the HTTP
+    clients reject it with an error that quotes the whole value.
     """
-    return os.environ.get("TAKEN_TRANSPORT", "").strip().lower() == "httpx"
+    for var in ("GH_TOKEN", "GITHUB_TOKEN"):
+        token = os.environ.get(var, "").strip()
+        if _TOKEN_RE.fullmatch(token):
+            return token
+    return None
+
+
+def use_httpx():
+    """True when REST calls should go over the httpx transport.
+
+    An explicit TAKEN_TRANSPORT decides: "httpx" (any case) enables it and
+    anything else keeps the subprocess path, which is the safe direction
+    for a typo'd value. When it is unset, a token in the environment
+    selects httpx, so `gh` is only needed when there is no token.
+    """
+    choice = os.environ.get("TAKEN_TRANSPORT", "").strip().lower()
+    if choice:
+        return choice == "httpx"
+    return env_token() is not None
 
 
 def quote_proxy_url(raw):
@@ -171,6 +193,10 @@ def _client_kwargs():
         "timeout": DEFAULT_TIMEOUT,
         "verify": _verify_arg(),
         "limits": _httpx().Limits(max_connections=20, max_keepalive_connections=20),
+        # GitHub answers 301 for a renamed or moved repository. `gh` follows
+        # it; httpx does not unless told to. The Authorization header is
+        # dropped when a redirect leaves api.github.com.
+        "follow_redirects": True,
     }
     raw_proxy = _raw_proxy_url()
     if raw_proxy is not None:
@@ -237,8 +263,8 @@ def _resolve_bearer():
     """Return the Authorization header value, or None when unavailable.
 
     Surrogate first (this environment's authd; the egress proxy swaps it
-    for the real credential, so taken never sees a raw token), then the
-    standard GH_TOKEN/GITHUB_TOKEN env vars. The value is never logged.
+    for the real credential), then the standard GH_TOKEN/GITHUB_TOKEN env
+    vars. The value is never logged.
     """
     global _surrogate
     if _surrogate is not None:
@@ -253,11 +279,15 @@ def _resolve_bearer():
                 return _BEARER_PREFIX + _surrogate
             except Exception:
                 _surrogate = None
-        for var in ("GH_TOKEN", "GITHUB_TOKEN"):
-            token = os.environ.get(var)
-            if token:
-                return _BEARER_PREFIX + token
+        token = env_token()
+        if token is not None:
+            return _BEARER_PREFIX + token
     return None
+
+
+def has_credential():
+    """True when api_get can authenticate, so it will not raise TransportAuthError."""
+    return _resolve_bearer() is not None
 
 
 def _clear_surrogate():

@@ -1,7 +1,8 @@
 # GraphQL fetch paths
 
 `taken` ships three fetch paths for the single-issue pipeline. GraphQL is
-the default for logged-in users (`gh` authenticated): one query per issue
+the default for logged-in users (a user token in `GH_TOKEN` /
+`GITHUB_TOKEN`, or `gh` authenticated): one query per issue
 instead of ~10 REST calls, with identical verdicts. REST remains the
 default for anonymous use, the automatic per-issue fallback when the
 GraphQL transport fails, and always available via `--rest` /
@@ -9,9 +10,9 @@ GraphQL transport fails, and always available via `--rest` /
 
 | Path | Flag / env | Transport |
 | ---- | ---------- | --------- |
-| A. REST (anonymous default, fallback, escape hatch) | `--rest` / `TAKEN_REST=1` | `gh api` subprocess per call, ~9-10 calls per issue |
-| B. GraphQL subprocess (logged-in default) | `--graphql` / `TAKEN_GRAPHQL=1` | one `gh api graphql` query per issue (1 call typical, up to 4 with pagination) |
-| C. GraphQL persistent session | `--persistent-session` / `TAKEN_PERSISTENT_SESSION=1` | same query over one HTTPS keep-alive connection held for the process lifetime |
+| A. REST (anonymous default, fallback, escape hatch) | `--rest` / `TAKEN_REST=1` | in-process HTTP client with a token in the environment, else a `gh api` subprocess per call; ~9-10 calls per issue |
+| B. GraphQL subprocess (default when logged in through `gh`) | `--graphql` / `TAKEN_GRAPHQL=1` | one `gh api graphql` query per issue (1 call typical, up to 4 with pagination) |
+| C. GraphQL persistent session (default with a user token in the environment) | `--persistent-session` / `TAKEN_PERSISTENT_SESSION=1` | same query over one HTTPS keep-alive connection held for the process lifetime |
 
 ## What the query fetches
 
@@ -61,11 +62,12 @@ Path B keeps taken's existing auth model: the `gh` CLI holds the
 credential and taken only ever sees API responses. taken never handles a
 token.
 
-Path C changes this deliberately, and only behind explicit opt-in:
+Path C changes this deliberately. It is used when the invoker puts a token
+in `GH_TOKEN` / `GITHUB_TOKEN`, and otherwise only behind explicit opt-in:
 
-- The token is obtained from `gh auth token` **once at startup**, via a
-  subprocess, and held in a single in-memory variable on the session
-  object.
+- The token is read from the environment, or from `gh auth token` via a
+  subprocess when no variable is set, **once at startup**, and held in a
+  single in-memory variable on the session object.
 - It is **never logged** (not even at debug level), **never written to
   disk** (the response cache stores only API payloads, never headers),
   and **never leaves the process** except as the `Authorization` header
@@ -77,7 +79,7 @@ Path C changes this deliberately, and only behind explicit opt-in:
   one reconnect and one retry of the read-only query; a second failure
   surfaces as `TakenError`.
 
-Why B remains the default: subprocess isolation means a compromised or
+Why B remains the default for a `gh` login: subprocess isolation means a compromised or
 buggy taken process cannot leak a token it never held. Path C trades that
 isolation for speed: one TLS handshake and no per-call process spawn. Use
 C for batch runs on machines you trust; the token lives only as long as
