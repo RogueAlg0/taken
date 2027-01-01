@@ -180,6 +180,21 @@ def test_discover_line_marks_milestone():
     assert format_discover_line(result).endswith("[milestone: v1.0]")
 
 
+def test_discover_line_shows_open_milestone_once():
+    result = {
+        "score": 3,
+        "target": "octo/repo#1",
+        "why": ["updated 1d ago", "milestoned: v1.0"],
+        "friendly_labels": [],
+        "welcoming": [],
+        "findings": _findings({"title": "v1.0", "due_on": None}),
+    }
+    line = format_discover_line(result)
+    assert line.count("v1.0") == 1
+    assert line.endswith("updated 1d ago [milestone: v1.0]")
+    assert result["why"] == ["updated 1d ago", "milestoned: v1.0"]
+
+
 def test_single_issue_json_carries_milestone(monkeypatch, capsys):
     monkeypatch.setattr(checks, "gh_api", make_fake(issue_response(MILESTONE), []))
     main(["octo/repo#1", "--rest", "--json"])
