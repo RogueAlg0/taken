@@ -13,7 +13,8 @@ from taken.verdict import CAUTION, GO, TAKEN, decide
 
 EXIT_CODES = {GO: 0, TAKEN: 1, CAUTION: 2}
 
-URL_RE = re.compile(r"^https?://github\.com/([^/\s]+)/([^/\s]+)/issues/(\d+)/?$")
+URL_RE = re.compile(r"^https?://github\.com/([^/\s]+)/([^/\s]+)/issues/(\d+)/?(?:[?#].*)?$")
+REPO_URL_RE = re.compile(r"^https?://github\.com/([^/\s?#]+)/([^/\s?#]+)/?(?:[?#].*)?$")
 SHORT_RE = re.compile(r"^([^/\s#]+)/([^/\s#]+)#(\d+)$")
 PATH_RE = re.compile(r"^([^/\s]+)/([^/\s]+)/issues/(\d+)/?$")
 REPO_RE = re.compile(r"^([^/\s#]+)/([^/\s#]+)$")
@@ -22,8 +23,8 @@ REPO_RE = re.compile(r"^([^/\s#]+)/([^/\s#]+)$")
 def parse_target(text):
     """Parse a target into ("issue", owner, repo, number) or ("repo", owner, repo, None).
 
-    Accepts owner/repo#123, GitHub issue URLs, or a bare owner/repo
-    (scan mode: check the repo's open issues automatically).
+    Accepts owner/repo#123, GitHub issue URLs, GitHub repo URLs, or a bare
+    owner/repo (scan mode: check the repo's open issues automatically).
     """
     text = text.strip()
     for pattern in (URL_RE, SHORT_RE, PATH_RE):
@@ -31,10 +32,11 @@ def parse_target(text):
         if match:
             owner, repo, number = match.groups()
             return ("issue", owner, repo, int(number))
-    match = REPO_RE.match(text)
-    if match:
-        owner, repo = match.groups()
-        return ("repo", owner, repo, None)
+    for pattern in (REPO_URL_RE, REPO_RE):
+        match = pattern.match(text)
+        if match:
+            owner, repo = match.groups()
+            return ("repo", owner, repo, None)
     return None
 
 
