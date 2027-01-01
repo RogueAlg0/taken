@@ -596,9 +596,11 @@ def format_discover_line(result):
     `target` identifier (owner/repo#number), `why` reason list, and any
     `friendly_labels` or `welcoming` signals, and returns a formatted single-line string.
     """
-    why = "; ".join(result["why"])
-    markers = "".join(f" [{m}]" for m in result["friendly_labels"] + result["welcoming"])
     milestone = checks.milestone_summary(result.get("findings") or {})
+    # The marker below already shows the milestone, so skip the scoring reason.
+    reasons = [r for r in result["why"] if not (milestone and r.startswith("milestoned: "))]
+    why = "; ".join(reasons)
+    markers = "".join(f" [{m}]" for m in result["friendly_labels"] + result["welcoming"])
     if milestone:
         markers += f" [milestone: {milestone}]"
     return f"{result['score']:3}  {result['target']}  {why}{markers}"
